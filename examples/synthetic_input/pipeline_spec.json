@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "sources": [
+    {"id": "observations", "type": "csv", "path": "synthetic.csv"}
+  ],
+  "field_mapping": {
+    "observations": {
+      "id": "id",
+      "pair": "pair",
+      "condition": "condition",
+      "group": "group",
+      "ab_group": "ab_group",
+      "age": "age",
+      "mass_g": {"column": "mass_g", "unit": "g", "semantic": "synthetic mass"},
+      "response": "response",
+      "baseline": "baseline",
+      "measure": "measure",
+      "category": "category"
+    }
+  },
+  "cleaning": [
+    {"action": "sentinel_to_missing", "column": "response", "sentinels": ["NA"]},
+    {"action": "drop_exact_duplicates", "reason": "synthetic exact duplicate; first occurrence retained"},
+    {"action": "filter", "column": "age", "op": ">=", "value": 18},
+    {"action": "convert_unit", "column": "mass_g", "from": "g", "to": "kg", "factor": "0.001"},
+    {"action": "convert_type", "column": "age", "type": "int"},
+    {"action": "convert_type", "column": "response", "type": "float"},
+    {"action": "convert_type", "column": "baseline", "type": "float"},
+    {"action": "convert_type", "column": "measure", "type": "float"},
+    {"action": "flag_outliers", "column": "baseline", "method": "iqr", "k": 1.5}
+  ],
+  "analysis": {
+    "alpha": 0.05,
+    "descriptive": {"columns": ["response", "baseline", "measure"], "group_by": "group"},
+    "tests": [
+      {"id": "welch_response", "method": "welch_t", "group": "ab_group", "value": "response", "groups": ["A", "B"]},
+      {"id": "paired_measure", "method": "paired_t", "pair": "pair", "group": "condition", "value": "measure", "groups": ["pre", "post"]},
+      {"id": "anova_baseline", "method": "anova", "group": "group", "value": "baseline", "groups": ["A", "B", "C"]},
+      {"id": "kruskal_baseline", "method": "kruskal", "group": "group", "value": "baseline", "groups": ["A", "B", "C"]},
+      {"id": "pearson_measure", "method": "pearson", "x": "baseline", "y": "measure"},
+      {"id": "spearman_measure", "method": "spearman", "x": "baseline", "y": "measure"}
+    ]
+  },
+  "plots": [
+    {"id": "scatter_measure", "type": "scatter", "x": "baseline", "y": "measure", "group": "group", "title": "SYNTHETIC paired measurements"},
+    {"id": "hist_response", "type": "hist", "value": "response", "group": "ab_group", "bins": 6, "title": "SYNTHETIC response distribution"},
+    {"id": "box_response", "type": "box", "value": "response", "group": "ab_group", "title": "SYNTHETIC response by group"},
+    {"id": "bar_baseline", "type": "grouped_bar", "x": "category", "y": "baseline", "group": "group", "error": "ci95", "title": "SYNTHETIC baseline means"}
+  ],
+  "report": {"title": "SYNTHETIC multistep analysis example (not a formal case)"},
+  "contract_mapping": {
+    "welch_p_value": {"result_id": "welch_response", "path": "p_value"},
+    "comparison_summary": {"template": "SYNTHETIC Welch mean difference {welch_response.mean_difference}, p={welch_response.p_value}; see result welch_response."}
+  }
+}

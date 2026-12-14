@@ -1,0 +1,136 @@
+# 多步骤数据分析 Skill（本地、可复核）
+
+## 用途与运行环境
+
+把本地科研表格或现有 SQLite 查询推进到“导入 → 清洗 → 分析 → 可视化 → 报告”的一条真实链，并保留可执行证据。适用于明确的单表或一对一主键整合、长表组间/配对分析和常见分布图。官方 `/input/case.json`、`task.md` 与数据字典始终优先于示例。
+
+仅使用 Python 标准库及已有 numpy、pandas、scipy、matplotlib；无网络请求、安装器或外部服务。本地回归环境为 Python 3.12.14、numpy 2.5.3、pandas 3.1.2、scipy 1.18.1；版本写入每次分析结果，图数据记录 matplotlib 版本。固定 UCI Concrete/Iris/Wine 只由官方运行时提供，本提交不含正式数据或答案。
+
+## 最小合成示例
+
+`examples/synthetic_input/` 是明确标记 SYNTHETIC 的公开接口示例；`examples/synthetic_render/` 是实际生成的完整链和真实 SVG/300dpi PNG，不是正式案例输出。复跑（Skill 根目录）：
+
+```bash
+python resources/run_pipeline.py --spec examples/synthetic_input/pipeline_spec.json --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md --outdir work-output
+python resources/verify_pipeline.py --outdir work-output --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md
+```
+
+相对源路径默认相对 spec 所在目录；也可用 `--source-root DIR` 显式指定。正常官方四命令流程见 `SKILL.md`。
+
+## pipeline_spec.json 接口
+
+### 输入、映射、join
+
+```json
+{
+  "version": 1,
+  "sources": [
+    {"id": "obs", "type": "csv", "path": "observations.csv"},
+    {"id": "meta", "type": "sqlite", "path": "study.sqlite", "query": "SELECT sample_id, arm FROM metadata"}
+  ],
+  "field_mapping": {
+    "obs": {"id": "sample", "value": {"column": "response", "unit": "g", "semantic": "mass"}},
+    "meta": {"meta_id": "sample_id", "arm": "arm"}
+  },
+  "joins": [{"left": "obs", "right": "meta", "left_key": "id", "right_key": "meta_id", "output": "joined"}],
+  "output_table": "joined"
+}
+```
+
+- `type` 为 `csv`、`tsv` 或 `sqlite`；CSV 默认 `utf-8-sig`，可用 `encoding` 声明实际编码。导入保留原始字符串和空单元格，另存 raw snapshot。
+- SQLite 必须 `query`，只允许一条 SELECT 或 WITH...SELECT。连接采用 `mode=ro`、`query_only` 和 authorizer，写语句、PRAGMA 注入、附件等拒绝；数据库文件本身纳入输入 hash。
+- 单表未给 mapping 时使用源字段恒等映射；多表每个源必须显式映射。mapping 的键是 canonical 字段，字符串值是源列；对象可附 `unit/semantic`。
+- 所有 join key 不得缺失或重复；两侧 key 集必须完全一致，以大小写敏感的精确字符串表示一对一 join，不 trim、不模糊匹配。映射后字段碰撞会报错。当前有意不处理多对一、多对多或近似匹配；先由数据责任人建立可信一对一键。
+
+### 清洗（按声明顺序）
+
+`cleaning` 是动作对象数组：
+
+| action | 必要参数与行为 |
+|---|---|
+| `sentinel_to_missing` | `column`, `sentinels` 数组；精确匹配，不去空格/改大小写；缺失不置零。 |
+| `drop_exact_duplicates` | 所有映射字段完全一致才 keep first；`reason` 写入 ledger，源行号不参与比较；排除行另存证据。 |
+| `filter` | `column`, `op`, `value`；`== != > >= < <= in not_in is_missing not_missing`。比较中的 missing 不通过。 |
+| `convert_unit` | `column`, `factor`, `from`, `to`；每个非缺失值用 `Decimal(str)` 转换，与 mapping 单位冲突时失败。 |
+| `convert_type` | `column`, `type`：`float/int/string/boolean/datetime`；错误显式失败，datetime 可给 `format`。 |
+| `flag_outliers` | `column`, `method=iqr/zscore`；IQR 可选 `k`，zscore 可选 `threshold` 和 `output`。仅新增 flag，默认不删除。 |
+
+任何行数变化写 `rows_before/rows_after/rows_excluded`、排除原因及 CSV 证据。`row-lineage.csv` 将 cleaned CSV 行回指 imported CSV 原始行。类型/单位转换保留 missing；缺失分析按结果各自记录成对或完整观测排除。
+
+### 预先声明统计
+
+```json
+"analysis": {
+  "alpha": 0.05,
+  "descriptive": {"columns": ["value"], "group_by": "arm"},
+  "tests": [
+    {"id": "welch_main", "method": "welch_t", "group": "arm", "value": "value", "groups": ["control", "treated"]},
+    {"id": "pre_post", "method": "paired_t", "pair": "subject", "group": "time", "value": "value", "groups": ["pre", "post"]},
+    {"id": "three_arms", "method": "anova", "group": "arm", "value": "value", "groups": ["A", "B", "C"]},
+    {"id": "rank_check", "method": "kruskal", "group": "arm", "value": "value", "groups": ["A", "B", "C"]},
+    {"id": "association", "method": "pearson", "x": "dose", "y": "value"},
+    {"id": "monotone", "method": "spearman", "x": "dose", "y": "value"}
+  ]
+}
+```
+
+只声明任务实际需要的检验，不必机械地执行全部方法。描述统计含 n/missing/mean/sd/quantiles/median/range 和均值 Student t CI。
+
+| 方法 | 设计拒绝条件 | 效应量和区间 |
+|---|---|---|
+| Welch t | 非两独立组、任一组 n<2、总方差零 | 均值差 Welch-Satterthwaite CI、Cohen d、Hedges g 小样本修正 |
+| paired t | pair-condition 重复、非两条件、完整对<2、差值方差零 | 对内均值差 t CI、Cohen dz；记录不完整对排除 |
+| one-way ANOVA | <2 组或任一组 n<2 | eta squared、各组均值 t CI、Shapiro/Levene 诊断 |
+| Kruskal | <2 组或任一组 n<2 | epsilon squared、各组描述 CI；不据此声称分布形状相同 |
+| Pearson/Spearman | 完整对<3或常量列 | 相关系数及近似 Fisher-z CI；Spearman 明确标为近似 |
+
+所有方法连同参数在执行前写入结果；即使分析中途失败也保留已完成描述结果。设计的独立性不能只靠 p 值证明；多重检验默认标为探索性，不自动宣称已控制 FDR。
+
+### 图与数字绑定
+
+`plots` 数组每项需唯一 `id` 和 `type`：
+
+- scatter：`x`, `y`, 可选 `group`；
+- hist：`value`（或 `x`）、可选 `group`, `bins`；
+- box：`value`（或 `y`）、可选 `group`；
+- grouped_bar：`x`, `y`, 可选 `group`, `error=ci95`。
+
+同一 figure 保存 `.svg`、300dpi `.png` 和 `.data.json`。后者保存真实散点位置、hist 数据/边界、box 样本或 bar 均值/n/CI。Grouped bar 误差线定义为每组均值的双侧 Student t 95% CI；n=1 区间未定义，不误标为 SD/SEM 或测量误差。
+
+`report.md` 由结果对象生成。数字形如 `0.01 <!-- bind:result_id|field.path|cleaned_sha256 -->`；图注有 figure ID/hash。不要手改这些数字；修改 spec 后重跑整条受影响链。
+
+### 动态官方 output_contract
+
+通用 artifact 字段自动绑定。任务特有字段在顶层 `contract_mapping` 声明，键名必须来自实际 `case.json`：
+
+```json
+"contract_mapping": {
+  "primary_p": {"result_id": "welch_main", "path": "p_value"},
+  "main_csv": {"artifact": "cleaned.csv"},
+  "short_answer": {"template": "Mean difference {welch_main.mean_difference}; p={welch_main.p_value}."}
+}
+```
+
+`template` 只能回填真实结果 ID 的 `{result_id.field.path}`；不能用预制正式答案代替执行。`value` 可用于任务要求的非数字静态标识，未知/无法判断字段仍应为 `null` 并保持 partial。适配器最终生成官方字段列表、未决字段、输入来源和产物 hash。
+
+## checkpoint、失败恢复与复现
+
+步骤固定为 import、clean、analyze、visualize、report。每步记录 spec/input/code hash、上游 execution ID、起止时间、输入输出 artifact hash、warnings/errors、origin、uncertainty、changes、实际执行次数和恢复次数。
+
+- `--resume` 只复用 completed、逐步 spec 相同、输入/代码相同、上游 ID 连续且所有输出 hash 匹配的 checkpoint；在 `run.json` 标 `skipped_verified`，不增加 execution count。
+- 某步 spec 改变只保留有效上游；其新 execution ID 使全部下游失效。原始输入变化使 import 及全部下游重算。分析失败修复后可重用 import/clean。
+- 失败保存可用 raw snapshot、清洗表、描述统计或已渲染图；`state.json` 标明失败/未运行/失效。旧产物不等于当前成功证据。
+- `reproduce.py` 不使用 resume，重新计算各步；需要原声明本地输入仍存在，并设置 `WEEKLY_SKILL_DIR`（默认 `/skills/weekly-skill`）。case/task 使用输出中的字节快照，在临时目录交给适配器。
+
+## 独立验证与质量边界
+
+```bash
+python resources/selftest.py
+python resources/harbor_case.py selftest
+```
+
+自检合成 18 个端到端/负向测试；证据见 `TEST-RESULTS.json`。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
+
+安全边界：这是内容完整性复核，不是带密钥的数字签名；若攻击者同时改所有产物及验证代码，本工具无法提供外部信任根。数据规模受本地内存和 900 秒平台预算限制；当前 join 仅一对一，编码需显式可解，不支持插补、模糊实体解析、复杂重复测量混合模型、自动多重校正或自动因果推断。
+
+未创建仓库或上传链接，不申报 GitHub 附加分。

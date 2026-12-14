@@ -1,0 +1,21 @@
+{
+  "case_id": "synthetic-public-interface",
+  "output_contract": [
+    "report_path",
+    "cleaned_data",
+    "analysis_results",
+    "quality_report",
+    "field_mapping",
+    "figures",
+    "state",
+    "lineage",
+    "run",
+    "reproduce",
+    "sources",
+    "uncertainty",
+    "change_records",
+    "main_summary",
+    "welch_p_value",
+    "comparison_summary"
+  ]
+}
