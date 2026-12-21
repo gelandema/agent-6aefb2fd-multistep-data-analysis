@@ -320,6 +320,83 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(analysis["status"], "success")
         self.assertIn("bind:ols_baseline_measure|statistic|" + analysis["input_sha256"], (self.output / "report.md").read_text(encoding="utf-8"))
 
+    def test_20_auto_case_adapter_and_compat_outputs(self):
+        auto_input = self.root / "auto_input"
+        auto_input.mkdir()
+        auto_input.joinpath("data.csv").write_text(
+            "id,group ,value,score\n1,A,10,1.0\n2,A,12,2.0\n3,B,20,3.0\n4,B,NA,4.0\n5,A,11,2.5\n6,B,22,4.5\n7,A,13,2.0\n",
+            encoding="utf-8")
+        case = {
+            "case_id": "synthetic-auto-case",
+            "modes": ["clean", "stats", "visualize", "dbquery", "code", "multistep"],
+            "inputs": ["data.csv"],
+            "metrics": ["value", "score"],
+            "group_by": "group",
+            "dictionary": {"value": {"type": "numeric"}, "score": {"type": "numeric"}},
+            "rules": {"normalize_columns": True, "key_columns": ["id"]},
+            "chart": {"kind": "bar", "x": "group", "y": "value"},
+            "query": 'SELECT "group", AVG(value) AS mean_value FROM data GROUP BY "group" ORDER BY "group"',
+            "workorder": ["compute group mean"],
+            "output_contract": ["cleaned_data", "quality_report", "stats", "chart", "query_result", "code_run", "report_path"],
+        }
+        auto_input.joinpath("case.json").write_text(json.dumps(case), encoding="utf-8")
+        auto_input.joinpath("task.md").write_text("Synthetic multistep task for the auto case adapter.", encoding="utf-8")
+        auto_output = self.root / "auto_output"
+        env = dict(os.environ)
+        env["MPLCONFIGDIR"] = str(self.root / "mpl")
+        completed = subprocess.run([sys.executable, str(RESOURCES / "run_pipeline.py"),
+                                    "--case", str(auto_input / "case.json"), "--task", str(auto_input / "task.md"),
+                                    "--outdir", str(auto_output), "--verify"],
+                                   text=True, capture_output=True, timeout=90, env=env)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("VERIFY PASS", completed.stdout)
+        result = read_json(auto_output / "result.json")
+        self.assertTrue(result["contract_complete"])
+        self.assertEqual(result["modes"], case["modes"])
+        self.assertTrue(all(result.get(name) is not None for name in case["output_contract"]))
+        self.assertEqual(result["stats"], "stats.json")
+        self.assertEqual(result["chart"], "chart.json")
+        self.assertEqual(result["query_result"], "query_result.json")
+        self.assertEqual(result["code_run"], "code_run.json")
+        stats_doc = read_json(auto_output / "stats.json")["stats"]
+        self.assertEqual(stats_doc["value"]["n"], 6)
+        self.assertEqual(stats_doc["value"]["missing"], 1)
+        self.assertEqual(stats_doc["_grouped_by"]["group"]["A"]["value"]["mean"], 11.5)
+        self.assertEqual(read_json(auto_output / "query_result.json")["rows"], 2)
+        self.assertEqual(read_json(auto_output / "code_run.json")["returncode"], 0)
+        self.assertEqual(read_json(auto_output / "quality.json")["output_rows"], 7)
+
+    def test_21_auto_case_sqlite_source_and_query(self):
+        auto_input = self.root / "sqlite_input"
+        auto_input.mkdir()
+        con = sqlite3.connect(auto_input / "data.sqlite")
+        pd.DataFrame({"id": [1, 2, 3, 4], "group": ["A", "A", "B", "B"],
+                      "value": [10, 12, 20, 22]}).to_sql("data", con, index=False)
+        con.close()
+        case = {"case_id": "synthetic-sqlite-auto", "modes": ["stats", "dbquery"],
+                "inputs": ["data.sqlite"], "metrics": ["value"], "group_by": "group",
+                "dictionary": {"value": {"type": "numeric"}},
+                "query": 'SELECT "group", AVG(value) AS mean_value FROM data GROUP BY "group" ORDER BY "group"',
+                "output_contract": ["stats", "query_result", "report_path"]}
+        auto_input.joinpath("case.json").write_text(json.dumps(case), encoding="utf-8")
+        auto_input.joinpath("task.md").write_text("Synthetic SQLite auto case.", encoding="utf-8")
+        auto_output = self.root / "sqlite_output"
+        env = dict(os.environ)
+        env["MPLCONFIGDIR"] = str(self.root / "mpl")
+        completed = subprocess.run([sys.executable, str(RESOURCES / "run_pipeline.py"),
+                                    "--case", str(auto_input / "case.json"), "--task", str(auto_input / "task.md"),
+                                    "--outdir", str(auto_output), "--verify"],
+                                   text=True, capture_output=True, timeout=90, env=env)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("VERIFY PASS", completed.stdout)
+        result = read_json(auto_output / "result.json")
+        self.assertTrue(result["contract_complete"])
+        self.assertEqual(result["query_result"], "query_result.json")
+        query = read_json(auto_output / "query_result.json")
+        self.assertEqual(query["rows"], 2)
+        self.assertEqual(query["preview"][0], {"group": "A", "mean_value": "11.0"})
+        self.assertEqual(read_json(auto_output / "stats.json")["stats"]["value"]["n"], 4)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -329,7 +406,7 @@ def main():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromTestCase(PipelineTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    evidence = {"suite": "synthetic multistep pipeline", "tests_run": result.testsRun,
+    evidence = {"suite": "synthetic multistep pipeline incl. auto case adapter", "tests_run": result.testsRun,
                 "failures": len(result.failures), "errors": len(result.errors), "seconds": time.time()-start,
                 "limitations": ["Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
                                 "Joins are deliberately one-to-one, exact and primary-key based; fuzzy/many-to-many joins are refused.",

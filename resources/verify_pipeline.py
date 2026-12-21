@@ -52,7 +52,8 @@ def close(actual, expected, label, tolerance=2e-9):
 
 def step_spec(spec, step):
     keys = {"import": ("sources", "field_mapping", "joins", "output_table"), "clean": ("cleaning",),
-            "analyze": ("analysis",), "visualize": ("plots",), "report": ("report", "contract_mapping")}[step]
+            "analyze": ("analysis",), "visualize": ("plots",),
+            "report": ("report", "contract_mapping", "query", "code", "case_id", "modes")}[step]
     return {key: spec.get(key) for key in keys}
 
 
@@ -283,11 +284,13 @@ def verify_plots(spec, outdir, cleaned_hash, df):
         require(root.tag.endswith("svg"), pid+": not a real SVG")
         verify_png(outdir/"figures"/f"{pid}.png")
         groups = sorted(df[group_col].dropna().astype(str).unique()) if group_col else [None]
-        if kind == "scatter":
-            require(len(payload["series"]) == len(groups), pid+" scatter groups")
+        if kind in ("scatter", "line"):
+            require(len(payload["series"]) == len(groups), pid+" scatter/line groups")
             for series, group in zip(payload["series"], groups):
                 part = df if group is None else df.loc[df[group_col].astype("string") == group]
                 both = pd.DataFrame({"x": numeric(part[plot["x"]], plot["x"]), "y": numeric(part[plot["y"]], plot["y"])}).dropna()
+                if kind == "line":
+                    both = both.iloc[both.x.argsort(kind="mergesort")]
                 require(series["group"] == group, pid+" scatter group order")
                 compare_list(series["x"], both.x.tolist(), pid+" scatter x")
                 compare_list(series["y"], both.y.tolist(), pid+" scatter y")

@@ -6,11 +6,13 @@ import argparse
 import ast
 import csv
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import traceback
 import uuid
@@ -22,7 +24,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-CODE_VERSION = "1.0.0"
+CODE_VERSION = "1.1.0"
 STEPS = ("import", "clean", "analyze", "visualize", "report")
 
 
@@ -119,7 +121,7 @@ def step_spec(spec, step):
     elif step == "visualize":
         keys = ("plots",)
     else:
-        keys = ("report", "contract_mapping")
+        keys = ("report", "contract_mapping", "query", "code", "case_id", "modes")
     return {k: spec.get(k) for k in keys}
 
 
@@ -159,10 +161,24 @@ def read_source(source, source_root):
         raise ValueError(f"Input does not exist: {declared}")
     if kind in ("csv", "tsv"):
         sep = "," if kind == "csv" else "\t"
-        try:
-            df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, na_filter=False, encoding=source.get("encoding", "utf-8-sig"))
-        except Exception as exc:
-            raise ValueError(f"Cannot import {declared}: {exc}") from exc
+        wanted = source.get("encoding") or "auto"
+        candidates = ["utf-8-sig", "utf-8", "utf-16", "utf-16-le", "utf-16-be", "gb18030", "cp1252", "latin-1"] if wanted in ("auto", None) else [wanted]
+        raw_bytes = path.read_bytes()
+        last_error = None
+        df = None
+        for enc in candidates:
+            try:
+                text = raw_bytes.decode(enc)
+                if "\ufffd" in text or "\x00" in text:
+                    raise ValueError("decoded text contains replacement/NUL characters")
+                frame = pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False, na_filter=False)
+                if frame.shape[1] > 1 or frame.shape[0] > 0:
+                    df = frame
+                    break
+            except Exception as exc:
+                last_error = exc
+        if df is None:
+            raise ValueError(f"Cannot import {declared}: {last_error}") from last_error
     elif kind == "sqlite":
         if not source.get("query"):
             raise ValueError("SQLite source requires an explicit SELECT query")
@@ -334,6 +350,56 @@ def clean_stage(spec, outdir):
             df = df.loc[~mask].copy()
             details.update({"definition": "exact duplicate across every mapped field; keep first; source-row lineage excluded from comparison",
                             "duplicate_rows_removed": int(mask.sum()), "reason": action.get("reason", "exact duplicate measurements, first occurrence retained")})
+        elif kind == "drop_duplicate_keys":
+            keys = action.get("columns")
+            if isinstance(keys, str):
+                keys = [keys]
+            if not isinstance(keys, list) or not keys:
+                raise ValueError(action_id + ": columns must be a nonempty list")
+            require_columns(df, keys, action_id)
+            # Key-based de-duplication is a distinct declared operation from
+            # exact-row de-duplication. Missing keys are retained and reported
+            # because they cannot be established as duplicate records.
+            mask = df.duplicated(subset=keys, keep="first")
+            missing_key = df[keys].isna().any(axis=1)
+            mask = mask & ~missing_key
+            removed = df.loc[mask].copy()
+            df = df.loc[~mask].copy()
+            details.update({"key_columns": keys, "keep": "first", "duplicate_rows_removed": int(mask.sum()),
+                            "missing_key_rows_retained": int(missing_key.sum()),
+                            "definition": "declared key columns only; rows with missing key are retained and counted",
+                            "source": action.get("source")})
+        elif kind == "impute_missing":
+            col = action.get("column")
+            require_columns(df, [col], action_id)
+            method = str(action.get("method", "")).lower()
+            missing_mask = df[col].isna()
+            n_missing = int(missing_mask.sum())
+            if method not in {"zero", "mean", "median", "constant"}:
+                raise ValueError(action_id + ": impute_missing method must be zero, mean, median, or constant")
+            if method == "constant":
+                fill = action.get("value")
+                if fill is None:
+                    raise ValueError(action_id + ": constant imputation needs value")
+                fill_values = pd.Series([fill], index=df.index)
+            else:
+                numeric = numeric_values(df[col], col)
+                if method == "zero":
+                    fill = 0.0
+                elif method == "mean":
+                    fill = float(numeric.mean()) if numeric.notna().any() else None
+                else:
+                    fill = float(numeric.median()) if numeric.notna().any() else None
+                if fill is None or (isinstance(fill, float) and not math.isfinite(fill)):
+                    raise ValueError(action_id + ": no observed values available for imputation")
+                fill_values = pd.Series([format(float(fill), ".17g")] * len(df), index=df.index, dtype=object)
+            if n_missing:
+                df[col] = df[col].astype(object)
+                df.loc[missing_mask, col] = fill_values.loc[missing_mask].astype(object).to_numpy()
+            details.update({"column": col, "method": method, "imputed": n_missing,
+                            "missing_before": n_missing, "missing_after": int(df[col].isna().sum()),
+                            "explicit_case_rule": action.get("source"),
+                            "policy": "only an explicit case/dictionary rule may impute; original missing count is preserved"})
         elif kind == "filter":
             keep = evaluate_filter(df, action)
             removed = df.loc[~keep].copy()
@@ -371,35 +437,75 @@ def clean_stage(spec, outdir):
             col = action.get("column")
             require_columns(df, [col], action_id)
             factor, source_unit, target_unit = action.get("factor"), action.get("from"), action.get("to")
+            offset = action.get("offset", "0")
             if factor is None or not source_unit or not target_unit:
                 raise ValueError(action_id + ": explicit factor/from/to units are required; ambiguous units are refused")
             if Decimal(str(factor)) == 0:
                 raise ValueError(action_id + ": zero unit factor is not invertible")
             field_map = json.loads((outdir / "field-mapping.json").read_text(encoding="utf-8"))
             declared_units = [f.get("unit") for src in field_map.get("sources", []) for f in src.get("fields", []) if f.get("canonical") == col and f.get("unit")]
-            if declared_units and any(unit != source_unit for unit in declared_units):
+            if declared_units and source_unit != "*" and any(unit != source_unit for unit in declared_units):
                 raise ValueError(action_id + f": source unit {source_unit} conflicts with dictionary/mapping unit {declared_units[0]}")
             values = []
             with localcontext() as ctx:
                 ctx.prec = 50
                 try:
+                    fdec, odec = Decimal(str(factor)), Decimal(str(offset))
                     for value in df[col]:
                         if pd.isna(value):
                             values.append(np.nan)
                         else:
-                            # Decimal(str) applies the exact declared decimal factor; no binary scaling.
-                            values.append(format(Decimal(str(value)) * Decimal(str(factor)), "f"))
+                            # Decimal(str) applies the exact declared decimal affine rule.
+                            values.append(format(Decimal(str(value)) * fdec + odec, "f"))
                 except InvalidOperation as exc:
                     raise ValueError(action_id + f": nondecimal value in {col}") from exc
             df[col] = values
-            details.update({"column": col, "from": source_unit, "to": target_unit, "factor_decimal": str(factor), "missing_preserved": True})
+            details.update({"column": col, "from": source_unit, "to": target_unit, "factor_decimal": str(factor),
+                            "offset_decimal": str(offset), "missing_preserved": True})
+        elif kind == "convert_unit_by_column":
+            col = action.get("column")
+            unit_col = action.get("unit_column")
+            require_columns(df, [col, unit_col], action_id)
+            factors, offsets = action.get("factors"), action.get("offsets") or {}
+            target_unit = action.get("to")
+            if not isinstance(factors, dict) or not factors or not target_unit:
+                raise ValueError(action_id + ": per-row unit conversion requires factors mapping and target unit")
+            dec_factors = {str(k): Decimal(str(v)) for k, v in factors.items()}
+            if any(v == 0 for v in dec_factors.values()):
+                raise ValueError(action_id + ": zero unit factor is not invertible")
+            dec_offsets = {str(k): Decimal(str(v)) for k, v in offsets.items()} if isinstance(offsets, dict) else {}
+            converted_rows = 0
+            values = []
+            with localcontext() as ctx:
+                ctx.prec = 50
+                try:
+                    for value, row_unit in zip(df[col], df[unit_col]):
+                        if pd.isna(value):
+                            values.append(np.nan)
+                            continue
+                        key = str(row_unit)
+                        if key not in dec_factors and "*" in dec_factors:
+                            key = "*"
+                        if key not in dec_factors:
+                            raise ValueError(action_id + f": unknown unit {row_unit!r} in {unit_col}; no implicit factor")
+                        values.append(format(Decimal(str(value)) * dec_factors[key] + dec_offsets.get(key, Decimal("0")), "f"))
+                        converted_rows += 1
+                except InvalidOperation as exc:
+                    raise ValueError(action_id + f": nondecimal value in {col}") from exc
+            df[col] = values
+            details.update({"column": col, "unit_column": unit_col, "to": target_unit,
+                            "factors": {k: str(v) for k, v in factors.items()},
+                            "rows_converted": converted_rows, "missing_preserved": True})
         elif kind == "flag_outliers":
             col = action.get("column")
             require_columns(df, [col], action_id)
             method = action.get("method", "iqr")
+            outlier_action = str(action.get("outlier_action") or action.get("action_mode") or "flag").lower()
             values = numeric_values(df[col], col)
             observed = values.dropna()
             flags = pd.Series(False, index=df.index)
+            if len(observed) == 0:
+                raise ValueError(action_id + ": no observed values for outlier rule")
             if method == "iqr":
                 q1, q3 = observed.quantile([0.25, 0.75])
                 k = float(action.get("k", 1.5))
@@ -412,13 +518,69 @@ def clean_stage(spec, outdir):
                 if len(observed) < 2 or sd == 0 or pd.isna(sd):
                     raise ValueError(action_id + ": zscore requires nonzero sample variance")
                 flags.loc[observed.index] = ((observed - observed.mean()) / sd).abs() > threshold
-                rule = {"mean": observed.mean(), "sample_sd": sd, "absolute_z_above": threshold}
+                low = float(observed.mean() - threshold * sd)
+                high = float(observed.mean() + threshold * sd)
+                rule = {"mean": observed.mean(), "sample_sd": sd, "absolute_z_above": threshold,
+                        "below": low, "above": high}
             else:
                 raise ValueError(action_id + ": method must be iqr or zscore")
             flag_col = safe_id(action.get("output", col + "_outlier"))
             df[flag_col] = flags.astype(bool).astype(str).str.lower()
+            if outlier_action == "cap":
+                cap_values = []
+                for raw_value, is_flag in zip(df[col], flags):
+                    if not is_flag or pd.isna(raw_value):
+                        cap_values.append(raw_value)
+                    else:
+                        num = float(raw_value)
+                        cap_values.append(format(min(max(num, float(low)), float(high)), ".17g"))
+                df[col] = pd.Series(cap_values, index=df.index, dtype=object).where(pd.notna(pd.Series(cap_values, index=df.index)), np.nan)
+                details.update({"action": "cap", "capped": int(flags.sum()), "bounds": [float(low), float(high)]})
+            elif outlier_action == "drop":
+                removed = df.loc[flags].copy()
+                df = df.loc[~flags].copy()
+                details.update({"action": "drop", "removed": int(flags.sum())})
+            elif outlier_action in ("flag", "none"):
+                details.update({"action": "flag", "flagged_not_removed": int(flags.sum())})
+            else:
+                raise ValueError(action_id + ": outlier action must be flag, cap, or drop")
             details.update({"column": col, "output": flag_col, "method": method, "rule": rule,
-                            "flagged_not_removed": int(flags.sum()), "default": "flag only"})
+                            "source": action.get("source")})
+        elif kind == "backfill":
+            col = action.get("column")
+            by = action.get("by") or action.get("group_by") or []
+            if isinstance(by, str):
+                by = [by]
+            require_columns(df, [col] + list(by), action_id)
+            method = str(action.get("method", "group_mean")).lower()
+            missing_mask = df[col].isna()
+            n_before = int(missing_mask.sum())
+            filled = df[col].copy()
+            if method in ("group_mean", "group_median"):
+                vals = numeric_values(df[col], col)
+                df["__bf_value"] = vals
+                grouped = df.groupby([df[b].astype("string") for b in by] if by else [0], dropna=False, observed=True)["__bf_value"]
+                fills = grouped.transform("mean" if method == "group_mean" else "median")
+                fills = fills.map(lambda x: format(float(x), ".17g") if pd.notna(x) else np.nan)
+                df[col] = df[col].astype(object).where(~missing_mask, fills)
+                df = df.drop(columns=["__bf_value"])
+            elif method == "group_first":
+                if not by:
+                    raise ValueError(action_id + ": group_first requires by columns")
+                for key, idx in df.groupby([df[b].astype("string") for b in by], dropna=False).groups.items():
+                    subset = df.loc[idx, col]
+                    observed = subset.dropna()
+                    if len(observed):
+                        df[col] = df[col].astype(object)
+                        df.loc[subset.index[subset.isna()], col] = observed.iloc[0]
+            elif method in ("ffill", "bfill"):
+                df[col] = df[col].ffill() if method == "ffill" else df[col].bfill()
+            else:
+                raise ValueError(action_id + ": backfill method must be group_mean, group_median, group_first, ffill, or bfill")
+            details.update({"column": col, "by": list(by), "method": method, "missing_before": n_before,
+                            "missing_after": int(df[col].isna().sum()), "imputed": n_before - int(df[col].isna().sum()),
+                            "source": action.get("source"),
+                            "policy": "backfill is applied only where the case explicitly declares it; missing remains recorded"})
         else:
             raise ValueError(action_id + ": unsupported cleaning action")
         evidence = save_excluded(removed, outdir, action_id, details.get("reason", f"Failed declared filter: {details.get('rule')}"))
@@ -782,8 +944,8 @@ def visualization_stage(spec, outdir):
     for plot in plots:
         pid = safe_id(plot.get("id", ""))
         kind = plot.get("type")
-        if kind not in ("scatter", "hist", "box", "grouped_bar"):
-            raise ValueError(pid + ": type must be scatter, hist, box, grouped_bar")
+        if kind not in ("scatter", "line", "hist", "box", "grouped_bar"):
+            raise ValueError(pid + ": type must be scatter, line, hist, box, grouped_bar")
         group_col = plot.get("group")
         required = [c for c in (plot.get("x"), plot.get("y"), plot.get("value"), group_col) if c]
         require_columns(df, required, pid)
@@ -800,6 +962,19 @@ def visualization_stage(spec, outdir):
                 part = df if group is None else df.loc[df[group_col].astype("string") == group]
                 pair = pd.DataFrame({"x": numeric_values(part[xcol], xcol), "y": numeric_values(part[ycol], ycol)}).dropna()
                 ax.scatter(pair.x, pair.y, s=18, alpha=0.75, label=group)
+                payload["series"].append({"group": group, "x": pair.x.tolist(), "y": pair.y.tolist()})
+            ax.set_xlabel(xcol); ax.set_ylabel(ycol)
+        elif kind == "line":
+            xcol, ycol = plot.get("x"), plot.get("y")
+            if not xcol or not ycol:
+                raise ValueError(pid + ": line requires x and y")
+            payload["series"] = []
+            for group in groups:
+                part = df if group is None else df.loc[df[group_col].astype("string") == group]
+                pair = pd.DataFrame({"x": numeric_values(part[xcol], xcol), "y": numeric_values(part[ycol], ycol)}).dropna()
+                order = pair.x.argsort(kind="mergesort")
+                pair = pair.iloc[order]
+                ax.plot(pair.x.to_numpy(float), pair.y.to_numpy(float), marker="o", markersize=3, linewidth=1.2, label=group)
                 payload["series"].append({"group": group, "x": pair.x.tolist(), "y": pair.y.tolist()})
             ax.set_xlabel(xcol); ax.set_ylabel(ycol)
         elif kind == "hist":
@@ -887,6 +1062,146 @@ def bind(result_id, path, value, input_hash):
     return f"{format_number(value)} <!-- bind:{result_id}|{path}|{input_hash} -->"
 
 
+def compatibility_stats(spec, outdir):
+    """Write the track's documented stats.json view from the same cleaned table."""
+    results = json.loads((outdir / "analysis-results.json").read_text(encoding="utf-8"))
+    cfg = spec.get("analysis") or {}
+    metrics = list((cfg.get("descriptive") or {}).get("columns") or [])
+    group_by = (cfg.get("descriptive") or {}).get("group_by")
+    df = pd.read_csv(outdir / "cleaned.csv", keep_default_na=False, na_filter=False).replace("", np.nan)
+    stats = {}
+    alpha = float(cfg.get("alpha", 0.05))
+    for col in metrics:
+        if col not in df.columns:
+            stats[col] = {"error": "column not found"}
+            continue
+        values = numeric_values(df[col], col)
+        observed = values.dropna()
+        info = describe(observed, alpha)
+        stats[col] = {"n": info["n"], "mean": info["mean"], "std": info["sd"],
+                      "min": info["min"], "max": info["max"], "median": info["median"],
+                      "missing": int(values.isna().sum())}
+    if group_by:
+        grouped = {}
+        for record in results.get("descriptive", {}).values():
+            if record.get("group_by") == group_by:
+                grouped.setdefault(str(record.get("group")), {})[record["column"]] = {
+                    "n": record.get("n"), "mean": record.get("mean"), "std": record.get("sd"),
+                    "missing": record.get("missing")}
+        stats["_grouped_by"] = {group_by: grouped}
+    return {"case_id": str(spec.get("case_id") or ""), "stats": stats}
+
+
+def compatibility_quality(spec, outdir):
+    quality = json.loads((outdir / "quality.json").read_text(encoding="utf-8"))
+    return {"case_id": str(spec.get("case_id") or ""), "inputs": [quality], "quality": quality,
+            "status": quality.get("status")}
+
+
+def compatibility_chart(spec, outdir, rows):
+    data_files = sorted((outdir / "figures").glob("*.data.json"))
+    if not data_files:
+        return None
+    payload = json.loads(data_files[0].read_text(encoding="utf-8"))
+    pid = payload["plot_id"]
+    png = outdir / "figures" / f"{pid}.png"
+    if not png.is_file():
+        return None
+    (outdir / "chart.png").write_bytes(png.read_bytes())
+    chart = {"case_id": str(spec.get("case_id") or ""), "chart": "chart.png", "kind": payload.get("type"),
+             "x": payload.get("x") or (payload.get("spec") or {}).get("x"),
+             "y": payload.get("y") or (payload.get("spec") or {}).get("y"),
+             "rows": int(rows), "figure": f"figures/{pid}.png",
+             "figure_data": f"figures/{pid}.data.json", "figure_svg": f"figures/{pid}.svg"}
+    return chart
+
+
+def compatibility_query(spec, outdir):
+    query = spec.get("query")
+    if not query:
+        if "dbquery" in (spec.get("modes") or []):
+            return {"case_id": str(spec.get("case_id") or ""), "error": "no query supplied",
+                    "columns": [], "rows": 0, "row_count": 0, "preview": []}
+        return None
+    text = re.sub(r"/\*.*?\*/|--[^\r\n]*", "", str(query), flags=re.S).strip()
+    payload = {"case_id": str(spec.get("case_id") or ""), "query": str(query)}
+    try:
+        if not re.match(r"(?is)^(SELECT|WITH)\b", text):
+            raise ValueError("query must be one read-only SELECT/WITH statement")
+        df = pd.read_csv(outdir / "cleaned.csv", keep_default_na=False, na_filter=False).replace("", np.nan)
+        con = sqlite3.connect(":memory:")
+        try:
+            df.to_sql("data", con, index=False, if_exists="replace")
+            # Expose declared source/table aliases too, without overwriting data.
+            aliases = set()
+            for source in spec.get("sources", []) or []:
+                for name in (source.get("id"), source.get("table"), Path(str(source.get("path", ""))).stem):
+                    if name and str(name) not in aliases and str(name).lower() not in {"data", "sqlite_master"}:
+                        aliases.add(str(name))
+            for alias in sorted(aliases):
+                quoted = alias.replace('"', '""')
+                try:
+                    con.execute(f'CREATE TABLE "{quoted}" AS SELECT * FROM data')
+                except sqlite3.Error:
+                    pass
+            res = pd.read_sql_query(text, con)
+        finally:
+            con.close()
+        payload.update({"columns": list(res.columns), "rows": int(len(res)),
+                        "row_count": int(len(res)),
+                        "preview": res.head(20).astype(str).to_dict(orient="records")})
+    except Exception as exc:
+        payload["error"] = f"{type(exc).__name__}: {exc}"
+        payload["columns"] = []
+        payload["rows"] = 0
+    return payload
+
+
+def compatibility_code(spec, outdir):
+    code_cfg = spec.get("code") or {}
+    if not code_cfg.get("enabled"):
+        return None
+    cfg = spec.get("analysis") or {}
+    metrics = list((cfg.get("descriptive") or {}).get("columns") or [])
+    group_by = (cfg.get("descriptive") or {}).get("group_by")
+    workorder = code_cfg.get("workorder") or []
+    script = f'''#!/usr/bin/env python3
+"""Generated analysis code; workorder={json.dumps(workorder, ensure_ascii=False)}"""
+import json
+from pathlib import Path
+import pandas as pd
+cfg = {json.dumps({"metrics": metrics, "group_by": group_by}, ensure_ascii=False)}
+df = pd.read_csv(Path(__file__).resolve().with_name("cleaned.csv"), keep_default_na=False, na_filter=False).replace("", pd.NA)
+out = {{"rows": len(df), "metrics": {{}}}}
+for col in cfg["metrics"]:
+    if col not in df.columns:
+        out["metrics"][col] = {{"error": "column not found"}}
+        continue
+    values = pd.to_numeric(df[col], errors="coerce").dropna()
+    out["metrics"][col] = {{"n": int(len(values)), "mean": float(values.mean()) if len(values) else None,
+                             "sd": float(values.std(ddof=1)) if len(values) > 1 else None}}
+if cfg.get("group_by") and cfg["group_by"] in df.columns:
+    out["grouped"] = {{}}
+    for group, sub in df.groupby(cfg["group_by"], dropna=True):
+        row = {{}}
+        for col in cfg["metrics"]:
+            if col in sub.columns:
+                vals = pd.to_numeric(sub[col], errors="coerce").dropna()
+                if len(vals):
+                    row[col] = {{"n": int(len(vals)), "mean": float(vals.mean())}}
+        out["grouped"][str(group)] = row
+print(json.dumps(out, ensure_ascii=False))
+'''
+    script_path = outdir / "analysis_code.py"
+    script_path.write_text(script, encoding="utf-8")
+    try:
+        proc = subprocess.run([sys.executable, str(script_path)], cwd=str(outdir), capture_output=True, text=True, timeout=120)
+        return {"case_id": str(spec.get("case_id") or ""), "script": "analysis_code.py", "returncode": proc.returncode,
+                "stdout": proc.stdout[:8000], "stderr": proc.stderr[:4000]}
+    except Exception as exc:
+        return {"case_id": str(spec.get("case_id") or ""), "script": "analysis_code.py", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def report_stage(spec, outdir):
     results = json.loads((outdir / "analysis-results.json").read_text(encoding="utf-8"))
     h = results["input_sha256"]
@@ -932,14 +1247,48 @@ def report_stage(spec, outdir):
         lines.append("- " + note)
     lines += ["", "## Reproduction", "", "Run `python reproduce.py` with the declared local inputs and this Skill installed. `verify_pipeline.py` independently recomputes critical statistics and checks bindings, plot data, checkpoints, and artifact hashes.", ""]
     write_text(outdir / "report.md", "\n".join(lines))
-    return {"outputs": [outdir / "report.md"], "origin": [{"artifact": "analysis-results.json", "sha256": sha256(outdir / "analysis-results.json")}],
-            "changes": ["Generated prose, tables, and captions from result IDs without manually transcribed numeric results."], "warnings": [],
-            "uncertainty": results.get("uncertainty", [])}
+    outputs = [outdir / "report.md"]
+    warnings, uncertainty = [], list(results.get("uncertainty", []))
+    # Compatibility views documented by the track schema.  They are derived
+    # from the same cleaned table/analysis results; they are not answers.
+    stats_view = compatibility_stats(spec, outdir)
+    write_json(outdir / "stats.json", stats_view)
+    outputs.append(outdir / "stats.json")
+    quality_view = compatibility_quality(spec, outdir)
+    write_json(outdir / "quality_report.json", quality_view)
+    outputs.append(outdir / "quality_report.json")
+    quality = json.loads((outdir / "quality.json").read_text(encoding="utf-8"))
+    chart_view = compatibility_chart(spec, outdir, quality.get("output_rows", 0))
+    if chart_view is not None:
+        write_json(outdir / "chart.json", chart_view)
+        outputs.extend([outdir / "chart.json", outdir / "chart.png"])
+    query_view = compatibility_query(spec, outdir)
+    if query_view is not None:
+        write_json(outdir / "query_result.json", query_view)
+        outputs.append(outdir / "query_result.json")
+        if query_view.get("error"):
+            warnings.append("Query failed and was recorded: " + query_view["error"])
+            uncertainty.append("The declared SQL query failed; query_result.json records the error and no query result is claimed.")
+    code_view = compatibility_code(spec, outdir)
+    if code_view is not None:
+        write_json(outdir / "code_run.json", code_view)
+        outputs.append(outdir / "code_run.json")
+        if code_view.get("returncode") not in (0, None):
+            warnings.append("Generated code returned nonzero exit code: " + str(code_view.get("returncode")))
+            uncertainty.append("The generated analysis script did not complete successfully; code_run.json preserves stdout/stderr.")
+        elif code_view.get("error"):
+            warnings.append("Generated code failed to run: " + str(code_view.get("error")))
+    if spec.get("auto_source", {}).get("extra_inputs"):
+        uncertainty.append("Extra declared inputs were snapshotted and hashed; the primary analysis table is " + str(spec["auto_source"].get("primary_input")) + ".")
+    return {"outputs": outputs, "origin": [{"artifact": "analysis-results.json", "sha256": sha256(outdir / "analysis-results.json")}],
+            "changes": ["Generated prose, tables, captions, stats.json, quality_report.json, chart.json, query_result.json, and code_run.json from recorded results."],
+            "warnings": warnings, "uncertainty": uncertainty}
 
 
 def output_patterns(step):
     return {"import": ["imported.csv", "field-mapping.json", "snapshots/*.csv"], "clean": ["cleaned.csv", "quality.json", "row-lineage.csv", "excluded/*.csv"],
-            "analyze": ["analysis-results.json"], "visualize": ["figures/*"], "report": ["report.md"]}[step]
+            "analyze": ["analysis-results.json"], "visualize": ["figures/*"],
+            "report": ["report.md", "stats.json", "quality_report.json", "chart.json", "chart.png", "query_result.json", "code_run.json", "analysis_code.py"]}[step]
 
 
 def contract_value(name, spec, status):
@@ -948,17 +1297,33 @@ def contract_value(name, spec, status):
         return mapping
     low = name.lower()
     exact = {"report": "report.md", "report_path": "report.md", "cleaned_csv": "cleaned.csv", "cleaned_data": "cleaned.csv",
-             "field_mapping": "field-mapping.json", "quality": "quality.json", "quality_report": "quality.json",
-             "analysis_results": "analysis-results.json", "state": "state.json", "lineage": "lineage.json",
-             "run": "run.json", "reproduce": "reproduce.py"}
+             "cleaned_table": "cleaned.csv", "field_mapping": "field-mapping.json", "quality": "quality.json",
+             "cleaning_report": "quality_report.json", "quality_report": "quality_report.json",
+             "analysis_results": "analysis-results.json", "analysis": "analysis-results.json",
+             "stats": "stats.json", "stats_json": "stats.json", "statistics": "stats.json", "summary_stats": "stats.json",
+             "chart": "chart.json", "chart_json": "chart.json", "figure": "chart.json", "plot": "chart.json",
+             "chart_png": "chart.png", "figure_png": "chart.png", "plot_png": "chart.png",
+             "query": "query_result.json", "query_result": "query_result.json", "sql_result": "query_result.json",
+             "query_json": "query_result.json",
+             "code": "code_run.json", "code_run": "code_run.json", "script_result": "code_run.json",
+             "code_json": "code_run.json", "code_py": "analysis_code.py", "script_py": "analysis_code.py",
+             "state": "state.json", "lineage": "lineage.json", "run": "run.json", "reproduce": "reproduce.py"}
     if name in exact:
         return exact[name]
     if "report" in low:
         return "report.md"
+    if "stats" in low or "statistic" in low:
+        return "stats.json"
+    if "chart" in low or "figure" in low or "plot" in low:
+        return "chart.json"
+    if "query" in low or "sql" in low:
+        return "query_result.json"
+    if "code" in low or "script" in low:
+        return "code_run.json"
+    if "quality" in low:
+        return "quality_report.json"
     if "clean" in low:
         return "cleaned.csv"
-    if "quality" in low:
-        return "quality.json"
     if "mapping" in low:
         return "field-mapping.json"
     if "lineage" in low:
@@ -1016,10 +1381,38 @@ def build_result(spec, case, state, outdir, finalize_error=None):
               "change_records": [{"step": s, "change": c} for s in STEPS for c in state["steps"][s].get("changes", [])],
               "errors": [{"step": s, "errors": state["steps"][s].get("errors", [])} for s in STEPS if state["steps"][s].get("errors")],
               "pipeline_status": state["status"]}
-    for name in ("report", "cleaned_data", "field_mapping", "quality_report", "state", "lineage", "run", "reproduce"):
+    for name in ("report", "cleaned_data", "field_mapping", "quality_report", "state", "lineage", "run", "reproduce",
+                 "stats", "chart", "query_result", "code_run"):
         value = contract_value(name, spec, result["status"])
         if value and (outdir / value).is_file():
             result[name] = value
+    result["task"] = "multistep-data-analysis-skill"
+    result["modes"] = list(spec.get("modes") or [])
+    try:
+        cleaned_rows = int(sum(1 for _ in open(outdir / "cleaned.csv", encoding="utf-8")) - 1) if (outdir / "cleaned.csv").is_file() else 0
+        cleaned_cols = len(pd.read_csv(outdir / "cleaned.csv", nrows=0).columns) if (outdir / "cleaned.csv").is_file() else 0
+    except Exception:
+        cleaned_rows, cleaned_cols = 0, 0
+    result["counts"] = {"rows": cleaned_rows, "columns": cleaned_cols, "inputs": len(state.get("inputs", []))}
+    deliverables = {}
+    for key, filename in (("stats", "stats.json"), ("chart", "chart.json"), ("query", "query_result.json"),
+                          ("code", "code_run.json"), ("quality_report", "quality_report.json"), ("cleaned", "cleaned.csv"),
+                          ("report", "report.md"), ("analysis", "analysis-results.json")):
+        if (outdir / filename).is_file():
+            deliverables[key] = filename
+    result["deliverables"] = deliverables
+    for optional_file, optional_key in (("query_result.json", "query"), ("code_run.json", "code")):
+        path = outdir / optional_file
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if payload.get("error") or (optional_key == "code" and payload.get("returncode") not in (0, None)):
+                    if result["status"] == "success":
+                        result["status"] = "partial"
+                    note = payload.get("error") or ("generated code exit code " + str(payload.get("returncode")))
+                    result["uncertainty"] = sorted(set(result.get("uncertainty", []) + [f"{optional_file}: {note}"]))
+            except Exception:
+                pass
     for field in case.get("output_contract_fields", []):
         if result.get(field) is not None:
             continue
@@ -1071,7 +1464,7 @@ with tempfile.TemporaryDirectory() as td:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--spec", required=True)
+    parser.add_argument("--spec", help="Explicit pipeline_spec.json; omit to derive a conservative spec from case.json")
     parser.add_argument("--case", required=True)
     parser.add_argument("--task", required=True)
     parser.add_argument("--outdir", required=True)
@@ -1079,13 +1472,25 @@ def main():
     parser.add_argument("--resume", action="store_true", help="Reuse only cryptographically valid completed upstream checkpoints")
     parser.add_argument("--verify", action="store_true", help="After finalization, run the independent verifier as part of the same command")
     args = parser.parse_args()
-    spec_path, case_path, task_path, outdir = Path(args.spec).resolve(), Path(args.case).resolve(), Path(args.task).resolve(), Path(args.outdir).resolve()
+    case_path, task_path, outdir = Path(args.case).resolve(), Path(args.task).resolve(), Path(args.outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
+    auto_mode = not args.spec
+    if auto_mode:
+        import auto_case
+        auto_spec = auto_case.build_spec(case_path, task_path)
+        outdir.mkdir(parents=True, exist_ok=True)
+        spec_path = outdir / "pipeline_spec.json"
+        write_json(spec_path, auto_spec)
+    else:
+        spec_path = Path(args.spec).resolve()
     spec_raw = spec_path.read_bytes()
     spec = json.loads(spec_raw.decode("utf-8-sig"))
+    # Preserve a top-level generated-from-case marker when using auto mode.
+    if auto_mode:
+        spec["auto_source"] = spec.get("auto_source", {})
     case = json.loads(case_path.read_text(encoding="utf-8-sig"))
     task_raw = task_path.read_bytes()
-    source_root = Path(args.source_root).resolve() if args.source_root else spec_path.parent
+    source_root = Path(args.source_root).resolve() if args.source_root else (case_path.parent if auto_mode else spec_path.parent)
     for source in spec.get("sources", []):
         p = Path(source.get("path", ""))
         resolved = p if p.is_absolute() else source_root / p

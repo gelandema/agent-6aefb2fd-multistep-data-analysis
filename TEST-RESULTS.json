@@ -1,9 +1,9 @@
 {
-  "suite": "synthetic multistep pipeline",
-  "tests_run": 19,
+  "suite": "synthetic multistep pipeline incl. auto case adapter",
+  "tests_run": 21,
   "failures": 0,
   "errors": 0,
-  "seconds": 115.02287435531616,
+  "seconds": 119.18289375305176,
   "limitations": [
     "Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
     "Joins are deliberately one-to-one, exact and primary-key based; fuzzy/many-to-many joins are refused.",
