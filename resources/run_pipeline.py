@@ -1189,7 +1189,7 @@ def compatibility_chart(spec, outdir, rows):
     return chart
 
 
-def compatibility_query(spec, outdir):
+def compatibility_query(spec, outdir, source_root=None):
     query = spec.get("query")
     if not query:
         if "dbquery" in (spec.get("modes") or []):
@@ -1232,8 +1232,11 @@ def compatibility_query(spec, outdir):
     except Exception as exc:
         fallback = None
         try:
-            run = json.loads((outdir / "run.json").read_text(encoding="utf-8"))
-            root = (outdir / run.get("source_root", ".")).resolve()
+            if source_root is not None:
+                root = Path(source_root).resolve()
+            else:
+                run = json.loads((outdir / "run.json").read_text(encoding="utf-8"))
+                root = (outdir / run.get("source_root", ".")).resolve()
             for source in spec.get("sources", []) or []:
                 if source.get("type") != "sqlite":
                     continue
@@ -1301,7 +1304,7 @@ print(json.dumps(out, ensure_ascii=False))
         return {"case_id": str(spec.get("case_id") or ""), "script": "analysis_code.py", "error": f"{type(exc).__name__}: {exc}"}
 
 
-def report_stage(spec, outdir):
+def report_stage(spec, outdir, source_root=None):
     results = json.loads((outdir / "analysis-results.json").read_text(encoding="utf-8"))
     h = results["input_sha256"]
     lines = ["# " + (spec.get("report") or {}).get("title", "Auditable data analysis"), "",
@@ -1361,7 +1364,7 @@ def report_stage(spec, outdir):
     if chart_view is not None:
         write_json(outdir / "chart.json", chart_view)
         outputs.extend([outdir / "chart.json", outdir / "chart.png"])
-    query_view = compatibility_query(spec, outdir)
+    query_view = compatibility_query(spec, outdir, source_root=source_root)
     if query_view is not None:
         write_json(outdir / "query_result.json", query_view)
         outputs.append(outdir / "query_result.json")
@@ -1628,7 +1631,7 @@ def main():
                    "status": "running", "code_sha256": code_hash, "spec_sha256": spec_hash}
     handlers = {"import": lambda: import_stage(spec, outdir, source_root), "clean": lambda: clean_stage(spec, outdir),
                 "analyze": lambda: analyze_stage(spec, outdir), "visualize": lambda: visualization_stage(spec, outdir),
-                "report": lambda: report_stage(spec, outdir)}
+                "report": lambda: report_stage(spec, outdir, source_root=source_root)}
     failed = False
     for order, step in enumerate(STEPS, 1):
         old_step = (old or {}).get("steps", {}).get(step, {})

@@ -454,36 +454,31 @@ def _plot_plan(case, metrics, columns, group_by, task_text, normalize=False):
     if kind in ("bar", "grouped_bar", "barplot"):
         y = y or (metrics[0] if metrics else None)
         x = x or group_by or next((c for c in columns if c not in [y] and c not in metrics), None)
-        if not x or not y or x not in columns or y not in columns:
-            return []
-        return [{"id": "chart", "type": "grouped_bar", "x": x, "y": y, "group": g,
-                 "error": "ci95", "title": chart.get("title") or f"{y} by {x}"}]
+        if x and y and x in columns and y in columns:
+            return [{"id": "chart", "type": "grouped_bar", "x": x, "y": y, "group": g,
+                     "error": "ci95", "title": chart.get("title") or f"{y} by {x}"}]
     if kind in ("scatter", "scatterplot", "point"):
         x = x or (metrics[0] if len(metrics) > 0 else None)
         y = y or (metrics[1] if len(metrics) > 1 else None)
-        if not x or not y or x not in columns or y not in columns:
-            return []
-        return [{"id": "chart", "type": "scatter", "x": x, "y": y, "group": g,
-                 "title": chart.get("title") or f"{y} vs {x}"}]
+        if x and y and x in columns and y in columns:
+            return [{"id": "chart", "type": "scatter", "x": x, "y": y, "group": g,
+                     "title": chart.get("title") or f"{y} vs {x}"}]
     if kind in ("line", "timeseries", "trend"):
         x = x or (metrics[0] if len(metrics) > 0 else None)
         y = y or (metrics[1] if len(metrics) > 1 else metrics[0] if metrics else None)
-        if not x or not y or x not in columns or y not in columns:
-            return []
-        return [{"id": "chart", "type": "line", "x": x, "y": y, "group": g,
-                 "title": chart.get("title") or f"{y} vs {x}"}]
+        if x and y and x in columns and y in columns:
+            return [{"id": "chart", "type": "line", "x": x, "y": y, "group": g,
+                     "title": chart.get("title") or f"{y} vs {x}"}]
     if kind in ("hist", "histogram"):
         value = chart.get("value") or y or (metrics[0] if metrics else None)
-        if not value or value not in columns:
-            return []
-        return [{"id": "chart", "type": "hist", "value": value, "group": g,
-                 "bins": int(chart.get("bins", 10)), "title": chart.get("title") or value}]
+        if value and value in columns:
+            return [{"id": "chart", "type": "hist", "value": value, "group": g,
+                     "bins": int(chart.get("bins", 10)), "title": chart.get("title") or value}]
     if kind in ("box", "boxplot"):
         value = chart.get("value") or y or (metrics[0] if metrics else None)
-        if not value or value not in columns:
-            return []
-        return [{"id": "chart", "type": "box", "value": value, "group": g,
-                 "title": chart.get("title") or value}]
+        if value and value in columns:
+            return [{"id": "chart", "type": "box", "value": value, "group": g,
+                     "title": chart.get("title") or value}]
     # Unknown/absent chart kind: derive only a transparent default from the
     # declared metrics/grouping.  The resulting plot is still recorded in the
     # spec and verified against the cleaned table.
