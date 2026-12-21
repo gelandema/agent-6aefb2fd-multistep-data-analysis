@@ -8,12 +8,12 @@
 
 Agent 先读实际 task、数据字典、case output_contract，再按真实字段写 `pipeline_spec.json`。运行器支持本地 CSV/TSV、SQLite 只读 SELECT、多表显式映射和严格一对一主键 join；清洗提供 sentinel→missing、精确重复删除与理由、筛选、Decimal 单位/类型转换和默认异常 flag。
 
-分析按任务预声明描述统计、Welch/配对 t、ANOVA/Kruskal、Pearson/Spearman，输出相应效应量与 CI。四类图实际生成 SVG、300dpi PNG 和真实图数据；报告正文、表格、图注从结果 ID 自动回填。逐步 state/checkpoint 保存输入、代码、上下游 execution ID、产物 hash、质量账和异常；resume 不冒充重算，spec/输入/上游变化使下游失效。独立 verifier 复算关键结果并拒绝陈旧 checkpoint、报告/state 篡改。动态合同直接复用 Harbor 适配器定稿。
+分析按任务预声明描述统计、Welch/Student t、Mann-Whitney、配对 t、ANOVA/Kruskal、卡方、Pearson/Spearman 和 simple OLS，输出相应效应量、CI 与设计边界。四类图实际生成 SVG、300dpi PNG 和真实图数据；报告正文、表格、图注从结果 ID 自动回填。逐步 state/checkpoint 保存输入、代码、上下游 execution ID、产物 hash、质量账和异常；resume 不冒充重算，spec/输入/上游变化使下游失效。独立 verifier 复算关键结果并拒绝陈旧 checkpoint、报告/state 篡改。正常流程用两条命令完成 inspect 与 run；`--verify` 在同一次运行内调用独立 verifier。动态合同直接复用 Harbor 适配器定稿。
 
-调用与完整 spec 见 `SKILL.md`、`README.md`。合成最小输入位于 `examples/synthetic_input/`；实际渲染产物由示例命令生成，不作为预生成正式答案捆绑。不含 UCI 正式案例答案。
+调用与完整 spec 见 `SKILL.md`、`README.md`。合成最小输入位于 `examples/synthetic_input/`；`examples/synthetic_render/` 只保留生成的接口说明，实际渲染产物由示例命令生成，不作为预生成正式答案捆绑。不含 UCI 正式案例答案。
 
 ## 好效果
 
-本地实际运行 18 项 synthetic 测试，18 通过、0 失败、0 error；覆盖完整正向六类统计和四类图、resume 不重复、分析失败修复恢复、输入/清洗规则变化的下游失效、一对一 TSV/CSV join、重复 key 拒绝、missing 不转零、Welch/图/报告一致、SQLite SELECT 与写拒绝、空表/缺列、report/state 篡改、陈旧 checkpoint、Decimal 账和配对设计失败。复用 `harbor_case.py` selftest 亦通过。机器可读结果见 `TEST-RESULTS.json`。
+本地实际运行 19 项 synthetic 测试，19 通过、0 失败、0 error；覆盖十类统计和四类图、resume 不重复、分析失败修复恢复、输入/清洗规则变化的下游失效、一对一 TSV/CSV join、重复 key 拒绝、missing 不转零、Welch/图/报告一致、SQLite SELECT 与写拒绝、空表/缺列、report/state 篡改、陈旧 checkpoint、Decimal 账和配对设计失败。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：四个新增统计方法从拒绝到完整链通过、`--verify` 从拒绝到成功、正常命令 `4→2`、缺失示例路径补齐；这是工程证据，不是官方分数。复用 `harbor_case.py` selftest 亦通过。机器可读结果见 `TEST-RESULTS.json`。
 
-本任务未加载固定 UCI 正式数据进行本地测试，也不声称基础 Agent 对照胜率或平台分数；这些须由官方运行时给出。已知边界是一对一 join、内存内处理、显式编码、常规单因素/配对设计，以及无外部密钥时不能防御同时改全套代码和产物的攻击。公开作品地址见 `GITHUB_URL.txt`。
+本任务未加载固定 UCI 正式数据进行本地测试，也不声称基础 Agent 对照胜率或平台分数；这些须由官方运行时给出。已知边界是一对一 join、内存内处理、显式编码、常规单因素/配对设计与 simple OLS，以及无外部密钥时不能防御同时改全套代码和产物的攻击。公开作品地址见 `GITHUB_URL.txt`。

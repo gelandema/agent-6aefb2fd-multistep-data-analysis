@@ -8,14 +8,14 @@
 
 ## 最小合成示例
 
-`examples/synthetic_input/` 是明确标记 SYNTHETIC 的公开接口示例；`examples/synthetic_render/` 是实际生成的完整链和真实 SVG/300dpi PNG，不是正式案例输出。复跑（Skill 根目录）：
+`examples/synthetic_input/` 是明确标记 SYNTHETIC 的公开接口示例；`examples/synthetic_render/` 是文档约定的本地演示输出目录，文本型提交只保留 `README.md`，不捆绑生成的 SVG/300dpi PNG，也不是正式案例输出。复跑（Skill 根目录）可用两条正常命令：
 
 ```bash
-python resources/run_pipeline.py --spec examples/synthetic_input/pipeline_spec.json --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md --outdir work-output
-python resources/verify_pipeline.py --outdir work-output --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md
+python resources/harbor_case.py inspect --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md --out context.json
+python resources/run_pipeline.py --spec examples/synthetic_input/pipeline_spec.json --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md --outdir work-output --verify
 ```
 
-相对源路径默认相对 spec 所在目录；也可用 `--source-root DIR` 显式指定。正常官方四命令流程见 `SKILL.md`。
+`--verify` 在同一次运行中调用独立 verifier；也可以单独运行 `verify_pipeline.py --outdir work-output --case ... --task ...` 诊断。相对源路径默认相对 spec 所在目录；也可用 `--source-root DIR` 显式指定。两条正常官方命令流程见 `SKILL.md`。
 
 ## pipeline_spec.json 接口
 
@@ -79,10 +79,14 @@ python resources/verify_pipeline.py --outdir work-output --case examples/synthet
 | 方法 | 设计拒绝条件 | 效应量和区间 |
 |---|---|---|
 | Welch t | 非两独立组、任一组 n<2、总方差零 | 均值差 Welch-Satterthwaite CI、Cohen d、Hedges g 小样本修正 |
+| Student t | 非两独立组、任一组 n<2、总方差零 | 等方差假设下均值差合并方差 t CI、Hedges g；明确声明等方差模型 |
+| Mann-Whitney | 非两独立组、任一组 n<2 | U 统计量、秩双列相关；不自动解释为中位数检验，不制造效应 CI |
 | paired t | pair-condition 重复、非两条件、完整对<2、差值方差零 | 对内均值差 t CI、Cohen dz；记录不完整对排除 |
 | one-way ANOVA | <2 组或任一组 n<2 | eta squared、各组均值 t CI、Shapiro/Levene 诊断 |
 | Kruskal | <2 组或任一组 n<2 | epsilon squared、各组描述 CI；不据此声称分布形状相同 |
 | Pearson/Spearman | 完整对<3或常量列 | 相关系数及近似 Fisher-z CI；Spearman 明确标为近似 |
+| OLS simple | 完整对<3 或常量列 | 斜率、截距、slope SE/t/CI、R-squared；内样本、非因果，不替代残差/影响检查 |
+| chi-square | 观测列联表小于 2x2 | 无连续性校正 Pearson chi-square、Cramér V、期望频数与近似适用性诊断 |
 
 所有方法连同参数在执行前写入结果；即使分析中途失败也保留已完成描述结果。设计的独立性不能只靠 p 值证明；多重检验默认标为探索性，不自动宣称已控制 FDR。
 
@@ -129,8 +133,8 @@ python resources/selftest.py
 python resources/harbor_case.py selftest
 ```
 
-自检合成 18 个端到端/负向测试；证据见 `TEST-RESULTS.json`。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
+自检合成 19 个端到端/负向测试；证据见 `TEST-RESULTS.json`。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：4 个新增统计方法从不可运行到完整链并核验通过，`--verify` 参数从拒绝到成功，正常命令 `4→2`，缺失的 `examples/synthetic_render/` 路径被补齐；这些是工程证据，不是官方分数。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
 
 安全边界：这是内容完整性复核，不是带密钥的数字签名；若攻击者同时改所有产物及验证代码，本工具无法提供外部信任根。数据规模受本地内存和 900 秒平台预算限制；当前 join 仅一对一，编码需显式可解，不支持插补、模糊实体解析、复杂重复测量混合模型、自动多重校正或自动因果推断。
 
-未创建仓库或上传链接，不申报 GitHub 附加分。
+公开仓库为 `https://github.com/gelandema/agent-6aefb2fd-multistep-data-analysis`，入口见 `GITHUB_URL.txt`。

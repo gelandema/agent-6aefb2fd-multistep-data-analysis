@@ -553,9 +553,11 @@ def analyze_stage(spec, outdir):
             raise ValueError("Duplicate test result id: " + rid)
         method = test.get("method")
         record = {"result_id": rid, "method": method, "declared_spec": test, "input_sha256": results["input_sha256"]}
-        if method in ("welch_t", "paired_t", "anova", "kruskal"):
+        if method in ("welch_t", "student_t", "mann_whitney", "paired_t", "anova", "kruskal"):
             group_col, value_col = test.get("group"), test.get("value")
             require_columns(df, [group_col, value_col], rid)
+        if method == "chi_square":
+            require_columns(df, [test.get("row"), test.get("column")], rid)
         if method == "welch_t":
             order, samples = group_samples(df, group_col, value_col, test.get("groups"))
             if len(samples) != 2 or any(len(x) < 2 for x in samples):
@@ -580,6 +582,39 @@ def analyze_stage(spec, outdir):
                            "effect_size": {"name": "Hedges g (pooled-SD standardized mean difference)", "cohens_d": d, "value": d*correction, "small_sample_correction": correction},
                            "assumptions": {"independence": "declared by design, not established by a p-value", "normality_by_group": assumption_normality(samples)},
                            "excluded_missing": int(df[value_col].isna().sum())})
+        elif method in ("student_t", "mann_whitney"):
+            order, samples = group_samples(df, group_col, value_col, test.get("groups"))
+            if len(samples) != 2 or any(len(x) < 2 for x in samples):
+                raise ValueError(rid + f": {method} requires exactly two independent groups with n>=2")
+            a, b = samples
+            n1, n2 = len(a), len(b)
+            if method == "student_t":
+                if np.var(a, ddof=1) + np.var(b, ddof=1) == 0:
+                    raise ValueError(rid + ": zero total variance")
+                test_result = stats.ttest_ind(a, b, equal_var=True)
+                v1, v2 = np.var(a, ddof=1), np.var(b, ddof=1)
+                dfree = n1 + n2 - 2
+                pooled = math.sqrt(((n1 - 1) * v1 + (n2 - 1) * v2) / dfree)
+                difference = float(np.mean(a) - np.mean(b))
+                margin = float(stats.t.ppf(1 - alpha / 2, dfree)) * pooled * math.sqrt(1 / n1 + 1 / n2)
+                correction = 1 - 3 / (4 * (n1 + n2) - 9)
+                d = difference / pooled
+                record.update({"design": "two independent groups; equal-variance Student t declared before analysis", "groups": order, "n": [n1, n2],
+                               "statistic": float(test_result.statistic), "df": float(dfree), "p_value": float(test_result.pvalue),
+                               "mean_difference": difference, "difference_direction": f"{order[0]} minus {order[1]}",
+                               "confidence_interval": {"definition": f"Pooled-variance Student t two-sided {1-alpha:.3g} CI of mean difference", "low": difference-margin, "high": difference+margin},
+                               "effect_size": {"name": "Hedges g (pooled-SD standardized mean difference)", "cohens_d": d, "value": d * correction, "small_sample_correction": correction},
+                               "assumptions": {"independence": "declared by design, not established by a p-value", "normality_by_group": assumption_normality(samples), "equal_variance": "declared equal-variance model; inspect dispersion"},
+                               "excluded_missing": int(df[value_col].isna().sum())})
+            else:
+                test_result = stats.mannwhitneyu(a, b, alternative="two-sided", method="auto")
+                effect = float(2 * test_result.statistic / (n1 * n2) - 1)
+                record.update({"design": "two independent groups; rank-based Mann-Whitney comparison", "groups": order, "n": [n1, n2],
+                               "statistic": float(test_result.statistic), "statistic_name": "Mann-Whitney U", "df": None, "p_value": float(test_result.pvalue),
+                               "effect_size": {"name": "rank-biserial correlation", "value": effect},
+                               "confidence_interval": {"definition": "No interval estimate is produced by this rank test", "low": None, "high": None},
+                               "assumptions": {"independence": "declared by design", "distribution_shape": "rank test does not establish equal shapes; stochastic ordering is not a pure median test"},
+                               "excluded_missing": int(df[value_col].isna().sum())})
         elif method == "paired_t":
             pair_col = test.get("pair")
             require_columns(df, [pair_col], rid)
@@ -665,6 +700,62 @@ def analyze_stage(spec, outdir):
                            "confidence_interval": {"definition": f"Approximate Fisher-z two-sided {1-alpha:.3g} CI" + (" (approximation for Spearman)" if method == "spearman" else ""), "low": float(low) if low is not None else None, "high": float(high) if high is not None else None},
                            "assumptions": {"independence": "declared by design", "linearity_or_monotonicity": "inspect the declared scatter plot"},
                            "excluded_missing_pairs": int(len(df)-len(pair_df))})
+        elif method == "chi_square":
+            row_col, col_col = test.get("row"), test.get("column")
+            pair = df[[row_col, col_col]].dropna()
+            table = pd.crosstab(pair[row_col], pair[col_col])
+            if table.shape[0] < 2 or table.shape[1] < 2:
+                raise ValueError(rid + ": chi_square requires at least a 2 by 2 observed table")
+            chi = stats.chi2_contingency(table.to_numpy(), correction=False)
+            n = int(table.to_numpy().sum())
+            k = min(table.shape[0] - 1, table.shape[1] - 1)
+            effect = math.sqrt(float(chi.statistic) / (n * k))
+            expected = chi.expected_freq
+            record.update({"design": "independent categorical counts; row and column margins observed", "row_field": row_col, "column_field": col_col,
+                           "row_order": [str(x) for x in table.index], "column_order": [str(x) for x in table.columns],
+                           "table": table.to_numpy(int).tolist(), "n": n, "statistic": float(chi.statistic),
+                           "statistic_name": "Pearson chi-square without continuity correction", "df": int(chi.dof), "p_value": float(chi.pvalue),
+                           "effect_size": {"name": "Cramer's V", "value": effect},
+                           "confidence_interval": {"definition": "No interval estimate is produced for Cramer's V", "low": None, "high": None},
+                           "assumptions": {"independence": "declared by design", "expected_counts": expected.tolist(),
+                                           "minimum_expected": float(expected.min()), "cells_expected_below_5": int((expected < 5).sum()),
+                                           "chi_square_approximation_adequate": bool(expected.min() >= 1 and (expected >= 5).mean() >= 0.8)},
+                           "excluded_missing": int(len(df) - len(pair))})
+            if not record["assumptions"]["chi_square_approximation_adequate"]:
+                results["warnings"].append(rid + ": expected-cell criteria suggest the chi-square approximation may be unreliable; no automatic replacement test was chosen.")
+        elif method == "ols_simple":
+            xcol, ycol = test.get("x"), test.get("y")
+            require_columns(df, [xcol, ycol], rid)
+            pair = df[[xcol, ycol]].copy()
+            pair[xcol] = numeric_values(pair[xcol], xcol)
+            pair[ycol] = numeric_values(pair[ycol], ycol)
+            pair = pair.replace([np.inf, -np.inf], np.nan).dropna()
+            if len(pair) < 3:
+                raise ValueError(rid + ": simple OLS requires at least three complete pairs")
+            x = pair[xcol].to_numpy(float)
+            y = pair[ycol].to_numpy(float)
+            if np.std(x) == 0 or np.std(y) == 0:
+                raise ValueError(rid + ": simple OLS is undefined with a constant variable")
+            fit = stats.linregress(x, y)
+            n = len(x)
+            df_res = n - 2
+            fitted = fit.intercept + fit.slope * x
+            sse = float(np.sum((y - fitted) ** 2))
+            sst = float(np.sum((y - np.mean(y)) ** 2))
+            r2 = 1 - sse / sst
+            se = float(fit.stderr)
+            statistic = float(fit.slope / se) if se > 0 else None
+            p_value = float(2 * stats.t.sf(abs(statistic), df_res)) if statistic is not None else 0.0
+            crit = float(stats.t.ppf(1 - alpha / 2, df_res))
+            low, high = (float(fit.slope - crit * se), float(fit.slope + crit * se)) if se > 0 else (None, None)
+            record.update({"design": "complete paired observations; unpenalized simple linear OLS, association not causation", "x_field": xcol, "y_field": ycol,
+                           "n": n, "slope": float(fit.slope), "intercept": float(fit.intercept), "r_squared": r2,
+                           "statistic": float(fit.slope), "statistic_name": "OLS slope", "slope_standard_error": se, "slope_t": statistic,
+                           "df": df_res, "p_value": p_value,
+                           "confidence_interval": {"definition": f"Student t two-sided {1-alpha:.3g} CI for the OLS slope", "low": low, "high": high},
+                           "effect_size": {"name": "R squared (in-sample)", "value": r2},
+                           "assumptions": {"independence": "declared by design", "linearity": "declared linear model; inspect residuals", "constant_variance": "not established by this fit", "influence": "not established by this fit"},
+                           "excluded_missing_pairs": int(len(df) - n)})
         else:
             raise ValueError(rid + ": unsupported or missing method")
         results["tests"][rid] = record
@@ -986,6 +1077,7 @@ def main():
     parser.add_argument("--outdir", required=True)
     parser.add_argument("--source-root")
     parser.add_argument("--resume", action="store_true", help="Reuse only cryptographically valid completed upstream checkpoints")
+    parser.add_argument("--verify", action="store_true", help="After finalization, run the independent verifier as part of the same command")
     args = parser.parse_args()
     spec_path, case_path, task_path, outdir = Path(args.spec).resolve(), Path(args.case).resolve(), Path(args.task).resolve(), Path(args.outdir).resolve()
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1157,6 +1249,16 @@ def main():
         if final_status:
             # Preserve adapter nulls and honest partial status; do not fabricate unknown official fields.
             pass
+        if args.verify and not failed:
+            import subprocess
+            verified = subprocess.run([sys.executable, str(Path(__file__).with_name("verify_pipeline.py")),
+                                       "--outdir", str(outdir), "--case", str(case_path), "--task", str(task_path)],
+                                      text=True, capture_output=True)
+            print(verified.stdout.strip())
+            if verified.stderr.strip():
+                print(verified.stderr.strip(), file=sys.stderr)
+            if verified.returncode:
+                return 1
     except Exception as exc:
         result = build_result(spec, case_for_result, state, outdir, str(exc))
         write_json(outdir / "result.json", result)

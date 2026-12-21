@@ -1,0 +1,137 @@
+{
+  "ablation": "multistep agent v1.0 public commit vs current work tree",
+  "baseline_commit": "b9f9024",
+  "probe_type": "local synthetic engineering ablation; not an official score or base-Agent comparison",
+  "probes": {
+    "extended_methods": {
+      "baseline_v1_0": {
+        "run": {
+          "return_code": 1,
+          "stdout": "{\"case_id\": \"synthetic-public-interface\", \"contract_complete\": false, \"unresolved\": [\"report_path\"], \"artifact_count\": 18}",
+          "stderr": "",
+          "seconds": 1.878
+        },
+        "state_status": "partial",
+        "analysis_methods": [
+          "anova",
+          "kruskal",
+          "paired_t",
+          "pearson",
+          "spearman",
+          "welch_t"
+        ]
+      },
+      "optimized": {
+        "run": {
+          "return_code": 0,
+          "stdout": "{\"case_id\": \"synthetic-public-interface\", \"contract_complete\": true, \"unresolved\": [], \"artifact_count\": 34}",
+          "stderr": "",
+          "seconds": 3.333
+        },
+        "state_status": "success",
+        "analysis_methods": [
+          "anova",
+          "chi_square",
+          "kruskal",
+          "mann_whitney",
+          "ols_simple",
+          "paired_t",
+          "pearson",
+          "spearman",
+          "student_t",
+          "welch_t"
+        ]
+      }
+    },
+    "integrated_verify_flag": {
+      "baseline_v1_0": {
+        "run": {
+          "return_code": 2,
+          "stdout": "",
+          "stderr": "usage: run_pipeline.py [-h] --spec SPEC --case CASE --task TASK --outdir\n                       OUTDIR [--source-root SOURCE_ROOT] [--resume]\nrun_pipeline.py: error: unrecognized arguments: --verify",
+          "seconds": 1.616
+        },
+        "state_status": null,
+        "analysis_methods": [],
+        "verify_pass_in_stdout": false
+      },
+      "optimized": {
+        "run": {
+          "return_code": 0,
+          "stdout": "{\"case_id\": \"synthetic-public-interface\", \"contract_complete\": true, \"unresolved\": [], \"artifact_count\": 34}\nVERIFY PASS {\"verified\": true, \"case_id\": \"synthetic-public-interface\", \"steps\": 5, \"descriptive_results\": 9, \"tests\": 6, \"figures\": 4, \"bindings_checked\": true}",
+          "stderr": "",
+          "seconds": 4.967
+        },
+        "state_status": "success",
+        "analysis_methods": [
+          "anova",
+          "kruskal",
+          "paired_t",
+          "pearson",
+          "spearman",
+          "welch_t"
+        ],
+        "verify_pass_in_stdout": true
+      }
+    },
+    "workflow_commands": {
+      "baseline_v1_0": {
+        "commands": 4,
+        "return_codes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "all_passed": true,
+        "seconds": 5.156
+      },
+      "optimized": {
+        "commands": 2,
+        "return_codes": [
+          0,
+          0
+        ],
+        "all_passed": true,
+        "seconds": 4.986
+      }
+    },
+    "documented_example": {
+      "baseline_v1_0": {
+        "path_exists": false,
+        "readme_mentions_path": true
+      },
+      "optimized": {
+        "path_exists": true,
+        "readme_mentions_path": true
+      }
+    },
+    "recorded_tests": {
+      "baseline_v1_0": {
+        "tests_run": 18,
+        "failures": 0,
+        "errors": 0
+      },
+      "optimized": {
+        "tests_run": 19,
+        "failures": 0,
+        "errors": 0
+      }
+    }
+  },
+  "summary": {
+    "extended_methods_baseline_run": 1,
+    "extended_methods_optimized_run": 0,
+    "integrated_verify_baseline": 2,
+    "integrated_verify_optimized": 0,
+    "workflow_commands": "4->2",
+    "documented_example_exists": {
+      "baseline": false,
+      "optimized": true
+    },
+    "recorded_tests": {
+      "baseline": 18,
+      "optimized": 19
+    }
+  }
+}

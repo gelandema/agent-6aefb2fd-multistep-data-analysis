@@ -306,6 +306,20 @@ class PipelineTests(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("duplicate pair-condition", read_json(self.output / "state.json")["steps"]["analyze"]["errors"][0]["message"])
 
+    def test_19_student_mannwhitney_chi_square_and_ols(self):
+        spec = self.spec()
+        spec["analysis"]["tests"].extend([
+            {"id": "student_response", "method": "student_t", "group": "ab_group", "value": "response", "groups": ["A", "B"]},
+            {"id": "mw_response", "method": "mann_whitney", "group": "ab_group", "value": "response", "groups": ["A", "B"]},
+            {"id": "chi_group_category", "method": "chi_square", "row": "group", "column": "category"},
+            {"id": "ols_baseline_measure", "method": "ols_simple", "x": "baseline", "y": "measure"}])
+        self.save_spec(spec)
+        self.success()
+        analysis = read_json(self.output / "analysis-results.json")
+        self.assertEqual({r["method"] for r in analysis["tests"].values()}, {"welch_t", "paired_t", "anova", "kruskal", "pearson", "spearman", "student_t", "mann_whitney", "chi_square", "ols_simple"})
+        self.assertEqual(analysis["status"], "success")
+        self.assertIn("bind:ols_baseline_measure|statistic|" + analysis["input_sha256"], (self.output / "report.md").read_text(encoding="utf-8"))
+
 
 def main():
     parser = argparse.ArgumentParser()

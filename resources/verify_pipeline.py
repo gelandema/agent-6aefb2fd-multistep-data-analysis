@@ -141,6 +141,30 @@ def verify_analysis(spec, outdir, cleaned_hash, df, analysis):
             close(record["confidence_interval"]["high"], diff+margin, rid+" CI high")
             close(record["effect_size"]["cohens_d"], d, rid+" Cohen d")
             close(record["effect_size"]["value"], d*correction, rid+" Hedges g")
+        elif method in ("student_t", "mann_whitney"):
+            order, groups = samples_for_test(df, test)
+            require(record["groups"] == order and record["n"] == [len(x) for x in groups], rid + " group accounting")
+            a, b = groups
+            n1, n2 = len(a), len(b)
+            if method == "student_t":
+                expected = stats.ttest_ind(a, b, equal_var=True)
+                v1, v2 = np.var(a, ddof=1), np.var(b, ddof=1)
+                dfree = n1 + n2 - 2
+                pooled = math.sqrt(((n1 - 1) * v1 + (n2 - 1) * v2) / dfree)
+                diff = np.mean(a) - np.mean(b)
+                margin = stats.t.ppf(1 - alpha / 2, dfree) * pooled * math.sqrt(1 / n1 + 1 / n2)
+                close(record["statistic"], expected.statistic, rid + " statistic")
+                close(record["p_value"], expected.pvalue, rid + " p-value")
+                close(record["df"], dfree, rid + " df")
+                close(record["mean_difference"], diff, rid + " mean difference")
+                close(record["confidence_interval"]["low"], diff - margin, rid + " CI low")
+                close(record["confidence_interval"]["high"], diff + margin, rid + " CI high")
+                close(record["effect_size"]["value"], diff / pooled * (1 - 3 / (4 * (n1 + n2) - 9)), rid + " Hedges g")
+            else:
+                expected = stats.mannwhitneyu(a, b, alternative="two-sided", method="auto")
+                close(record["statistic"], expected.statistic, rid + " U")
+                close(record["p_value"], expected.pvalue, rid + " p-value")
+                close(record["effect_size"]["value"], 2 * expected.statistic / (n1 * n2) - 1, rid + " rank-biserial")
         elif method == "paired_t":
             pair, group, value = test["pair"], test["group"], test["value"]
             order, _ = samples_for_test(df, test)
@@ -181,6 +205,44 @@ def verify_analysis(spec, outdir, cleaned_hash, df, analysis):
             close(record["p_value"], expected.pvalue, rid+" p-value")
             close(record["effect_size"]["value"], expected.statistic, rid+" effect")
             require(record["n"] == len(both), rid+" complete pair count")
+        elif method == "chi_square":
+            pair = df[[test["row"], test["column"]]].dropna()
+            table = pd.crosstab(pair[test["row"]], pair[test["column"]])
+            require(table.shape[0] >= 2 and table.shape[1] >= 2, rid + ": observed table is smaller than 2x2")
+            expected = stats.chi2_contingency(table.to_numpy(), correction=False)
+            n = int(table.to_numpy().sum())
+            k = min(table.shape[0] - 1, table.shape[1] - 1)
+            close(record["statistic"], expected.statistic, rid + " chi-square")
+            close(record["p_value"], expected.pvalue, rid + " p-value")
+            require(record["df"] == int(expected.dof), rid + " df")
+            close(record["effect_size"]["value"], math.sqrt(float(expected.statistic) / (n * k)), rid + " Cramer's V")
+            require(record["n"] == n and record["table"] == table.to_numpy(int).tolist(), rid + " table/count accounting")
+        elif method == "ols_simple":
+            pair = df[[test["x"], test["y"]]].copy()
+            pair[test["x"]] = numeric(pair[test["x"]], test["x"])
+            pair[test["y"]] = numeric(pair[test["y"]], test["y"])
+            pair = pair.replace([np.inf, -np.inf], np.nan).dropna()
+            x, y = pair.iloc[:, 0].to_numpy(float), pair.iloc[:, 1].to_numpy(float)
+            expected = stats.linregress(x, y)
+            n = len(x)
+            df_res = n - 2
+            fitted = expected.intercept + expected.slope * x
+            r2 = 1 - float(np.sum((y - fitted) ** 2)) / float(np.sum((y - np.mean(y)) ** 2))
+            se = float(expected.stderr)
+            t_value = float(expected.slope / se) if se > 0 else None
+            p_value = float(2 * stats.t.sf(abs(t_value), df_res)) if t_value is not None else 0.0
+            crit = float(stats.t.ppf(1 - alpha / 2, df_res))
+            close(record["statistic"], expected.slope, rid + " slope")
+            close(record["slope"], expected.slope, rid + " slope field")
+            close(record["intercept"], expected.intercept, rid + " intercept")
+            close(record["p_value"], p_value, rid + " p-value")
+            close(record["r_squared"], r2, rid + " R2")
+            close(record["slope_standard_error"], se, rid + " slope SE")
+            if se > 0:
+                close(record["confidence_interval"]["low"], expected.slope - crit * se, rid + " CI low")
+                close(record["confidence_interval"]["high"], expected.slope + crit * se, rid + " CI high")
+                close(record["slope_t"], t_value, rid + " slope t")
+            require(record["n"] == n, rid + " complete pair count")
         else:
             raise VerificationError(rid+": unsupported verifier method")
 
