@@ -1062,6 +1062,22 @@ def bind(result_id, path, value, input_hash):
     return f"{format_number(value)} <!-- bind:{result_id}|{path}|{input_hash} -->"
 
 
+def source_column_map(outdir):
+    path = outdir / "field-mapping.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        out = {}
+        for source in payload.get("sources", []) or []:
+            for field in source.get("fields", []) or []:
+                if field.get("canonical") and field.get("source_column"):
+                    out[str(field["canonical"])] = str(field["source_column"])
+        return out
+    except Exception:
+        return {}
+
+
 def compatibility_stats(spec, outdir):
     """Write the track's documented stats.json view from the same cleaned table."""
     results = json.loads((outdir / "analysis-results.json").read_text(encoding="utf-8"))
@@ -1081,6 +1097,14 @@ def compatibility_stats(spec, outdir):
         stats[col] = {"n": info["n"], "mean": info["mean"], "std": info["sd"],
                       "min": info["min"], "max": info["max"], "median": info["median"],
                       "missing": int(values.isna().sum())}
+    raw_map = source_column_map(outdir)
+    for col in list(metrics):
+        raw = raw_map.get(col)
+        if raw and raw != col and col in stats:
+            stats[raw] = dict(stats[col])
+    for col in (spec.get("auto_source") or {}).get("nonnumeric_metrics", []) or []:
+        if col in df.columns and col not in stats:
+            stats[col] = {"non_numeric": int(df[col].notna().sum())}
     if group_by:
         grouped = {}
         for record in results.get("descriptive", {}).values():
@@ -1089,6 +1113,11 @@ def compatibility_stats(spec, outdir):
                     "n": record.get("n"), "mean": record.get("mean"), "std": record.get("sd"),
                     "missing": record.get("missing")}
         stats["_grouped_by"] = {group_by: grouped}
+        # Keep the normalized grouping key, and add the declared source header
+        # when the case uses a spaced/raw column name.
+        raw_group = raw_map.get(str(group_by))
+        if raw_group and raw_group != group_by:
+            stats["_grouped_by"][raw_group] = grouped
     return {"case_id": str(spec.get("case_id") or ""), "stats": stats}
 
 
@@ -1108,9 +1137,12 @@ def compatibility_chart(spec, outdir, rows):
     if not png.is_file():
         return None
     (outdir / "chart.png").write_bytes(png.read_bytes())
+    x_canonical = payload.get("x") or (payload.get("spec") or {}).get("x")
+    y_canonical = payload.get("y") or (payload.get("spec") or {}).get("y")
+    raw_map = source_column_map(outdir)
     chart = {"case_id": str(spec.get("case_id") or ""), "chart": "chart.png", "kind": payload.get("type"),
-             "x": payload.get("x") or (payload.get("spec") or {}).get("x"),
-             "y": payload.get("y") or (payload.get("spec") or {}).get("y"),
+             "x": raw_map.get(str(x_canonical), x_canonical), "y": raw_map.get(str(y_canonical), y_canonical),
+             "x_canonical": x_canonical, "y_canonical": y_canonical,
              "rows": int(rows), "figure": f"figures/{pid}.png",
              "figure_data": f"figures/{pid}.data.json", "figure_svg": f"figures/{pid}.svg"}
     return chart
@@ -1129,6 +1161,11 @@ def compatibility_query(spec, outdir):
         if not re.match(r"(?is)^(SELECT|WITH)\b", text):
             raise ValueError("query must be one read-only SELECT/WITH statement")
         df = pd.read_csv(outdir / "cleaned.csv", keep_default_na=False, na_filter=False).replace("", np.nan)
+        # Make both canonical and declared source column names available to a
+        # SQL query, so a raw spaced header and its normalized name agree.
+        for canonical_name, source_name in source_column_map(outdir).items():
+            if canonical_name in df.columns and source_name != canonical_name and source_name not in df.columns:
+                df[source_name] = df[canonical_name]
         con = sqlite3.connect(":memory:")
         try:
             df.to_sql("data", con, index=False, if_exists="replace")

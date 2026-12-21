@@ -374,6 +374,41 @@ def _metrics(case, columns, dictionary, normalize=False):
     return list(dict.fromkeys(metrics))
 
 
+def _numeric_metric_subset(path, source, metrics, mapping):
+    """Keep declared metrics with at least one parseable numeric observation."""
+    if not metrics:
+        return [], []
+    try:
+        import pandas as pd
+        suffix = Path(path).suffix.lower()
+        if suffix in (".csv", ".tsv", ".txt"):
+            sep = "\t" if suffix == ".tsv" or source.get("type") == "tsv" else ","
+            df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, na_filter=False,
+                             encoding=source.get("encoding") or "utf-8-sig")
+        else:
+            import sqlite3 as _sql
+            con = _sql.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                df = pd.read_sql_query(source.get("query") or "SELECT * FROM data", con)
+            finally:
+                con.close()
+    except Exception:
+        return metrics, []
+    numeric, nonnumeric = [], []
+    for metric in metrics:
+        spec = mapping.get(metric)
+        raw_col = spec.get("column") if isinstance(spec, dict) else None
+        if raw_col not in df.columns:
+            nonnumeric.append(metric)
+            continue
+        numeric_values = pd.to_numeric(df[raw_col], errors="coerce")
+        if numeric_values.notna().any():
+            numeric.append(metric)
+        else:
+            nonnumeric.append(metric)
+    return numeric, nonnumeric
+
+
 def _tests(case, metrics, columns, group_by, task_text, normalize=False):
     analysis = case.get("analysis") if isinstance(case.get("analysis"), dict) else {}
     raw = case.get("tests") or analysis.get("tests") or []
@@ -537,6 +572,10 @@ def build_spec(case_path, task_path):
         if source is first_source:
             canonical_columns = list(mapping.keys())
     metrics = _metrics(case, canonical_columns, dictionary, normalize=normalize)
+    metrics, nonnumeric_metrics = _numeric_metric_subset(
+        first_path, first_source, metrics, field_mapping[first_source["id"]])
+    if not metrics:
+        raise ValueError("No declared metric has any parseable numeric observation; descriptive analysis cannot be fabricated")
     numeric_fields = _numeric_fields(case, dictionary, canonical_columns, metrics)
     group_by = case.get("group_by") or case.get("by")
     group_by = _normal_name(group_by) if group_by and normalize else group_by
@@ -579,6 +618,7 @@ def build_spec(case_path, task_path):
             "primary_input": first_source["id"],
             "extra_inputs": [s["id"] for _, s in sources[1:]],
             "metrics": metrics,
+            "nonnumeric_metrics": nonnumeric_metrics,
             "numeric_fields": numeric_fields,
             "group_by": group_by,
             "query_declared": bool(query),
