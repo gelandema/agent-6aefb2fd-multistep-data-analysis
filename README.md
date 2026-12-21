@@ -40,7 +40,7 @@ python resources/run_pipeline.py --case examples/synthetic_input/case.json --tas
 - `type` 为 `csv`、`tsv` 或 `sqlite`；CSV 默认自动尝试utf-8/utf-16/gb18030/cp1252/latin-1并拒绝含替换符或 NUL 的解码，也可用 `encoding` 明确声明。导入保留原始字符串和空单元格，另存 raw snapshot。
 - SQLite 必须 `query`，只允许一条 SELECT 或 WITH...SELECT。连接采用 `mode=ro`、`query_only` 和 authorizer，写语句、PRAGMA 注入、附件等拒绝；数据库文件本身纳入输入 hash。
 - 单表未给 mapping 时使用源字段恒等映射；多表每个源必须显式映射。mapping 的键是 canonical 字段，字符串值是源列；对象可附 `unit/semantic`。
-- 所有 join key 不得缺失或重复；两侧 key 集必须完全一致，以大小写敏感的精确字符串表示一对一 join，不 trim、不模糊匹配。映射后字段碰撞会报错。当前有意不处理多对一、多对多或近似匹配；先由数据责任人建立可信一对一键。
+- 默认 join 要求 key 无缺失/无重复且两侧 key 集完全一致，以大小写敏感的精确字符串表示一对一 join，不 trim、不模糊匹配；映射后字段碰撞会报错。显式声明 `how=left`、`how=inner_drop` 或 `drop_unmatched=true` 时按软对账 join 执行，未匹配/缺失 key 行只在 `field-mapping.json` 的 `join_outcomes` 记录数量后排除，不静默丢弃；多对多和近似匹配仍拒绝。
 
 ### 清洗（按声明顺序）
 
@@ -110,7 +110,7 @@ python resources/run_pipeline.py --case examples/synthetic_input/case.json --tas
 
 ### 动态官方 output_contract 与固定题面兼容视图
 
-自动 case 适配同时输出固定题面文档约定的 `stats.json`（`stats{column}` 与 `_grouped_by`）、`quality_report.json`、`chart.json`/`chart.png`、`query_result.json`、`code_run.json`，以及 `result.json` 的 `modes`、`counts`、`deliverables`；这些值均由 cleaned 表/真实执行生成。SQL 查询在内存只读连接中执行，失败写入 `query_result.json` 并保持 partial；生成的分析代码会真实运行并保存 stdout/stderr/returncode。通用 artifact 字段自动绑定。任务特有字段在顶层 `contract_mapping` 声明，键名必须来自实际 `case.json`：
+自动 case 适配同时输出固定题面文档约定的 `stats.json`（`stats{column}` 与 `_grouped_by`，同时保留原始列名别名）、`quality_report.json`、`chart.json`/`chart.png`、`query_result.json`、`code_run.json`，以及 `result.json` 的 `modes`、`counts`、`deliverables`；这些值均由 cleaned 表/真实执行生成。SQL 查询在内存只读连接中执行并同时暴露规范化列名与原始列名；失败时若输入为 SQLite 会再用真实只读数据库尝试并记录来源，仍失败则写入 `query_result.json` 并保持 partial。生成的分析代码会真实运行并保存 stdout/stderr/returncode。通用 artifact 字段自动绑定。任务特有字段在顶层 `contract_mapping` 声明，键名必须来自实际 `case.json`：
 
 ```json
 "contract_mapping": {
@@ -138,7 +138,7 @@ python resources/selftest.py
 python resources/harbor_case.py selftest
 ```
 
-自检合成 21 个端到端/负向测试（含自动 case 适配、CSV/SQLite、兼容输出与代码/SQL 执行）；证据见 `TEST-RESULTS.json`。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：4 个新增统计方法从不可运行到完整链并核验通过，`--verify` 参数从拒绝到成功，正常命令 `4→2`，缺失的 `examples/synthetic_render/` 路径被补齐；这些是工程证据，不是官方分数。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
+自检合成 22 个端到端/负向测试（含自动 case 适配、CSV/SQLite、兼容输出、代码/SQL 执行与软对账 join）；证据见 `TEST-RESULTS.json`。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：4 个新增统计方法从不可运行到完整链并核验通过，`--verify` 参数从拒绝到成功，正常命令 `4→2`，缺失的 `examples/synthetic_render/` 路径被补齐；这些是工程证据，不是官方分数。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
 
 安全边界：这是内容完整性复核，不是带密钥的数字签名；若攻击者同时改所有产物及验证代码，本工具无法提供外部信任根。数据规模受本地内存和 900 秒平台预算限制；当前 join 仅一对一，编码需显式可解，不支持插补、模糊实体解析、复杂重复测量混合模型、自动多重校正或自动因果推断。
 

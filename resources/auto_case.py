@@ -268,7 +268,8 @@ def _cleaning_plan(case, dictionary, numeric_fields, columns, mapping_keys, norm
                             "note": "numeric-field common sentinel tokens; exact match"})
     # Explicit JSON null/empty strings are already baseline missing; non-numeric
     # sentinels are converted too and recorded in the action ledger.
-    columns_rules = rules.get("columns") if isinstance(rules.get("columns"), dict) else {}
+    columns_rules_raw = rules.get("columns") if isinstance(rules.get("columns"), dict) else {}
+    columns_rules = {(ref(k) if normalize else str(k)): v for k, v in columns_rules_raw.items()}
     for field in numeric_fields:
         meta = dictionary.get(field) if isinstance(dictionary.get(field), dict) else {}
         column_meta = columns_rules.get(field) if isinstance(columns_rules.get(field), dict) else {}

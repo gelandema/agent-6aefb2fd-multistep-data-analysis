@@ -233,6 +233,7 @@ def import_stage(spec, outdir, source_root):
                                           "query": source.get("query"), "file_sha256": sha256(resolved),
                                           "raw_snapshot": raw_path.relative_to(outdir).as_posix(),
                                           "raw_snapshot_sha256": sha256(raw_path), "rows": len(raw), "fields": field_records})
+    join_outcomes = []
     for join in spec.get("joins", []) or []:
         left_name, right_name = join.get("left"), join.get("right")
         if left_name not in tables or right_name not in tables:
@@ -241,28 +242,67 @@ def import_stage(spec, outdir, source_root):
         lk, rk = join.get("left_key"), join.get("right_key")
         require_columns(left, [lk], "Left join")
         require_columns(right, [rk], "Right join")
-        for frame, key, name in ((left, lk, left_name), (right, rk, right_name)):
-            if frame[key].isna().any():
-                raise ValueError(f"Join key {name}.{key} contains missing values")
-            if frame[key].duplicated().any():
-                raise ValueError(f"Join key {name}.{key} has duplicate keys; primary-key join refused")
-        # Exact string representation: no trimming, locale coercion, or approximate key alignment.
-        lkeys = left[lk].map(lambda x: str(x))
-        rkeys = right[rk].map(lambda x: str(x))
-        if set(lkeys) != set(rkeys):
-            raise ValueError(f"Join keys are not aligned: {left_name}.{lk} vs {right_name}.{rk}")
-        overlap = (set(left.columns) & set(right.columns)) - {lk, rk}
-        if overlap:
-            raise ValueError("Post-mapping column collision requires renamed fields: " + ", ".join(sorted(overlap)))
-        l = left.copy()
-        r = right.copy()
-        l["__join_key"], r["__join_key"] = lkeys, rkeys
-        if rk != lk and rk in left.columns:
-            raise ValueError(f"Right key {rk} collides after mapping")
-        r = r.drop(columns=[rk])
-        merged = l.merge(r, on="__join_key", how="inner", validate="one_to_one", sort=False).drop(columns=["__join_key"])
-        if len(merged) != len(left) or len(merged) != len(right):
-            raise ValueError("Join did not preserve the one-to-one primary-key relationship")
+        how = str(join.get("how") or "inner").lower()
+        soft = bool(join.get("drop_unmatched") or join.get("soft_skip") or how in ("left", "inner_drop", "soft_skip"))
+        if not soft:
+            for frame, key, name in ((left, lk, left_name), (right, rk, right_name)):
+                if frame[key].isna().any():
+                    raise ValueError(f"Join key {name}.{key} contains missing values")
+                if frame[key].duplicated().any():
+                    raise ValueError(f"Join key {name}.{key} has duplicate keys; primary-key join refused")
+            # Exact string representation: no trimming, locale coercion, or approximate key alignment.
+            lkeys = left[lk].map(lambda x: str(x))
+            rkeys = right[rk].map(lambda x: str(x))
+            if set(lkeys) != set(rkeys):
+                raise ValueError(f"Join keys are not aligned: {left_name}.{lk} vs {right_name}.{rk}")
+            overlap = (set(left.columns) & set(right.columns)) - {lk, rk}
+            if overlap:
+                raise ValueError("Post-mapping column collision requires renamed fields: " + ", ".join(sorted(overlap)))
+            l = left.copy()
+            r = right.copy()
+            l["__join_key"], r["__join_key"] = lkeys, rkeys
+            if rk != lk and rk in left.columns:
+                raise ValueError(f"Right key {rk} collides after mapping")
+            r = r.drop(columns=[rk])
+            merged = l.merge(r, on="__join_key", how="inner", validate="one_to_one", sort=False).drop(columns=["__join_key"])
+            if len(merged) != len(left) or len(merged) != len(right):
+                raise ValueError("Join did not preserve the one-to-one primary-key relationship")
+            join_outcomes.append({"left": left_name, "right": right_name, "how": "strict_inner",
+                                  "left_rows": len(left), "right_rows": len(right), "matched_rows": len(merged),
+                                  "unmatched_left": 0, "unmatched_right": 0})
+        else:
+            # Explicit soft/reconciliation join: unmatched or missing-key rows
+            # are dropped only with a full count ledger, never silently.
+            for frame, key, name in ((left, lk, left_name), (right, rk, right_name)):
+                if frame.loc[frame[key].notna(), key].duplicated().any():
+                    raise ValueError(f"Join key {name}.{key} has duplicate keys; join refused even in soft mode")
+            overlap = (set(left.columns) & set(right.columns)) - {lk, rk}
+            if overlap:
+                raise ValueError("Post-mapping column collision requires renamed fields: " + ", ".join(sorted(overlap)))
+            if rk != lk and rk in left.columns:
+                raise ValueError(f"Right key {rk} collides after mapping")
+            l = left.copy()
+            r = right.copy()
+            l["__join_key"] = [str(v) if pd.notna(v) else f"__missing_l_{i}" for i, v in enumerate(l[lk])]
+            r["__join_key"] = [str(v) if pd.notna(v) else f"__missing_r_{i}" for i, v in enumerate(r[rk])]
+            l_nonmissing = l[lk].notna().to_numpy()
+            r_nonmissing = r[rk].notna().to_numpy()
+            l_real = set(l["__join_key"].to_numpy()[l_nonmissing])
+            r_real = set(r["__join_key"].to_numpy()[r_nonmissing])
+            common = l_real & r_real
+            unmatched_left = int((~l_nonmissing).sum() + sum(1 for x in l_real if x not in common))
+            unmatched_right = int((~r_nonmissing).sum() + sum(1 for x in r_real if x not in common))
+            if how in ("left", "soft_left"):
+                r = r.loc[r["__join_key"].isin(common)]
+                merged = l.merge(r, on="__join_key", how="left", validate="one_to_one", sort=False).drop(columns=["__join_key"])
+            else:
+                l = l.loc[l["__join_key"].isin(common)]
+                r = r.loc[r["__join_key"].isin(common)]
+                merged = l.merge(r, on="__join_key", how="inner", validate="one_to_one", sort=False).drop(columns=["__join_key"])
+            join_outcomes.append({"left": left_name, "right": right_name, "how": how,
+                                  "left_rows": len(left), "right_rows": len(right), "matched_rows": len(merged),
+                                  "unmatched_left": unmatched_left, "unmatched_right": unmatched_right,
+                                  "drop_unmatched": True, "policy": "explicit soft/reconciliation join; unmatched rows counted and not silently retained"})
         target = safe_id(join.get("output", "joined"))
         tables[target] = merged
     output_name = spec.get("output_table") or ("joined" if spec.get("joins") else sources[0]["id"])
@@ -276,7 +316,8 @@ def import_stage(spec, outdir, source_root):
     combined = tables[output_name]
     combined.to_csv(outdir / "imported.csv", index=False, lineterminator="\n")
     mapping_record.update({"output_table": output_name, "rows": len(combined), "columns": list(combined.columns),
-                           "alignment": "exact case-sensitive primary-key mapping; no fuzzy matching"})
+                           "alignment": "exact case-sensitive key mapping; no fuzzy/approximate matching",
+                           "join_outcomes": join_outcomes})
     write_json(outdir / "field-mapping.json", mapping_record)
     outputs = [outdir / "imported.csv", outdir / "field-mapping.json"] + list((outdir / "snapshots").glob("*.csv"))
     return {"outputs": outputs, "origin": mapping_record["sources"], "changes": ["Imported raw snapshots and applied only declared field mappings."],
@@ -1186,11 +1227,32 @@ def compatibility_query(spec, outdir):
             con.close()
         payload.update({"columns": list(res.columns), "rows": int(len(res)),
                         "row_count": int(len(res)),
-                        "preview": res.head(20).astype(str).to_dict(orient="records")})
+                        "preview": res.head(20).astype(str).to_dict(orient="records"),
+                        "query_source": "cleaned_data_in_memory_sqlite"})
     except Exception as exc:
-        payload["error"] = f"{type(exc).__name__}: {exc}"
-        payload["columns"] = []
-        payload["rows"] = 0
+        fallback = None
+        try:
+            run = json.loads((outdir / "run.json").read_text(encoding="utf-8"))
+            root = (outdir / run.get("source_root", ".")).resolve()
+            for source in spec.get("sources", []) or []:
+                if source.get("type") != "sqlite":
+                    continue
+                db = Path(str(source.get("path", "")))
+                db = (db if db.is_absolute() else root / db).resolve()
+                if db.is_file():
+                    fallback = sqlite_readonly(db, text)
+                    payload["query_source"] = "source_sqlite_readonly"
+                    break
+        except Exception:
+            fallback = None
+        if fallback is not None:
+            payload.update({"columns": list(fallback.columns), "rows": int(len(fallback)),
+                            "row_count": int(len(fallback)),
+                            "preview": fallback.head(20).astype(str).to_dict(orient="records")})
+        else:
+            payload["error"] = f"{type(exc).__name__}: {exc}"
+            payload["columns"] = []
+            payload["rows"] = 0
     return payload
 
 

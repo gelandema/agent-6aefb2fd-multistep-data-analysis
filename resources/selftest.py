@@ -397,6 +397,42 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(query["preview"][0], {"group": "A", "mean_value": "11.0"})
         self.assertEqual(read_json(auto_output / "stats.json")["stats"]["value"]["n"], 4)
 
+    def test_22_soft_join_records_unmatched_rows(self):
+        soft_input = self.root / "soft_input"
+        soft_input.mkdir()
+        soft_input.joinpath("left.csv").write_text("id,value\n1,10\n2,20\n3,30\n", encoding="utf-8")
+        soft_input.joinpath("right.csv").write_text("id,label\n2,b\n3,c\n4,d\n", encoding="utf-8")
+        spec = {
+            "version": 1, "sources": [
+                {"id": "left", "type": "csv", "path": "left.csv"},
+                {"id": "right", "type": "csv", "path": "right.csv"}],
+            "field_mapping": {"left": {"id": "id", "value": "value"}, "right": {"id": "id", "label": "label"}},
+            "joins": [{"left": "left", "right": "right", "left_key": "id", "right_key": "id",
+                       "output": "joined", "how": "inner_drop", "drop_unmatched": True}],
+            "output_table": "joined", "cleaning": [],
+            "analysis": {"alpha": 0.05, "descriptive": {"columns": ["value"]}, "tests": []},
+            "plots": [{"id": "hist_value", "type": "hist", "value": "value"}],
+            "report": {"title": "soft join synthetic"},
+        }
+        soft_input.joinpath("pipeline_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        soft_input.joinpath("case.json").write_text(json.dumps({"case_id": "soft-join-synthetic"}), encoding="utf-8")
+        soft_input.joinpath("task.md").write_text("Synthetic soft-join reconciliation task.", encoding="utf-8")
+        soft_output = self.root / "soft_output"
+        env = dict(os.environ)
+        env["MPLCONFIGDIR"] = str(self.root / "mpl")
+        completed = subprocess.run([sys.executable, str(RESOURCES / "run_pipeline.py"),
+                                    "--spec", str(soft_input / "pipeline_spec.json"),
+                                    "--case", str(soft_input / "case.json"), "--task", str(soft_input / "task.md"),
+                                    "--outdir", str(soft_output), "--verify"],
+                                   text=True, capture_output=True, timeout=90, env=env)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("VERIFY PASS", completed.stdout)
+        mapping = read_json(soft_output / "field-mapping.json")
+        self.assertEqual(mapping["join_outcomes"][0]["matched_rows"], 2)
+        self.assertEqual(mapping["join_outcomes"][0]["unmatched_left"], 1)
+        self.assertEqual(mapping["join_outcomes"][0]["unmatched_right"], 1)
+        self.assertEqual(read_json(soft_output / "quality.json")["output_rows"], 2)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -406,7 +442,7 @@ def main():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromTestCase(PipelineTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    evidence = {"suite": "synthetic multistep pipeline incl. auto case adapter", "tests_run": result.testsRun,
+    evidence = {"suite": "synthetic multistep pipeline incl. auto case adapter and soft join", "tests_run": result.testsRun,
                 "failures": len(result.failures), "errors": len(result.errors), "seconds": time.time()-start,
                 "limitations": ["Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
                                 "Joins are deliberately one-to-one, exact and primary-key based; fuzzy/many-to-many joins are refused.",
