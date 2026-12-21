@@ -445,7 +445,7 @@ def main():
     evidence = {"suite": "synthetic multistep pipeline incl. auto case adapter and soft join", "tests_run": result.testsRun,
                 "failures": len(result.failures), "errors": len(result.errors), "seconds": time.time()-start,
                 "limitations": ["Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
-                                "Joins are deliberately one-to-one, exact and primary-key based; fuzzy/many-to-many joins are refused.",
+                                "Joins default to exact one-to-one primary keys; explicit soft reconciliation records unmatched rows; fuzzy/many-to-many joins are refused.",
                                 "Verification is not a digital signature against an attacker who consistently rewrites every artifact and code file."]}
     if args.report:
         report = Path(args.report)

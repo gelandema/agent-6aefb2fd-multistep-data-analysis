@@ -6,7 +6,7 @@
   "seconds": 226.39971804618835,
   "limitations": [
     "Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
-    "Joins are deliberately one-to-one, exact and primary-key based; fuzzy/many-to-many joins are refused.",
+    "Joins default to exact one-to-one primary keys; explicit soft reconciliation records unmatched rows; fuzzy/many-to-many joins are refused.",
     "Verification is not a digital signature against an attacker who consistently rewrites every artifact and code file."
   ]
 }
