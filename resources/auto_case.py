@@ -17,7 +17,7 @@ from typing import Any
 
 COMMON_MISSING_TOKENS = [
     "-999", "-999.0", "-999.00", "NA", "N/A", "NaN", "nan", "null", "none",
-    "ND", "N.D.", "N/D", "BDL", "<LOD", "< LOD", "LOD", "not detected",
+    "ND", "N.D.", "N/D", "ND.", "BDL", "<LOD", "< LOD", "LOD", "not detected",
     "below detection limit", "below limit of detection", "trace", "TR",
 ]
 NON_NUMERIC_MISSING_TOKENS = {
@@ -305,8 +305,9 @@ def _cleaning_plan(case, dictionary, numeric_fields, columns, mapping_keys, norm
         tokens = list(dict.fromkeys(global_tokens + by_field.get(field, [])))
         if tokens:
             actions.append({"action": "sentinel_to_missing", "column": field, "sentinels": tokens,
+                            "trim": True, "case_insensitive": True,
                             "source": f"case.json#sentinels.{field}" if by_field.get(field) else "case.json#sentinels",
-                            "note": "numeric-field common sentinel tokens; exact match"})
+                            "note": "numeric-field sentinel tokens; explicit trim/case-fold, still only declared/common sentinels"})
     # Explicit JSON null/empty strings are already baseline missing; non-numeric
     # sentinels are converted too and recorded in the action ledger.
     columns_rules_raw = rules.get("columns") if isinstance(rules.get("columns"), dict) else {}
@@ -453,6 +454,53 @@ def _numeric_metric_subset(path, source, metrics, mapping):
         else:
             nonnumeric.append(metric)
     return numeric, nonnumeric
+
+
+def _auto_joins(case, sources, normalize=False):
+    """Translate explicit join declarations into the strict pipeline schema."""
+    rules = _rules(case)
+    raw = case.get("joins") or case.get("join") or rules.get("joins") or rules.get("join")
+    if not raw:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    def canonical_name(value):
+        return _normal_name(value) if normalize else str(value)
+    def find_source(name):
+        if not isinstance(name, str):
+            return None
+        wanted = name.strip()
+        for _, source in sources:
+            candidates = {str(source.get("id", "")), str(source.get("table", "")),
+                          Path(str(source.get("path", ""))).stem, Path(str(source.get("path", ""))).name}
+            if wanted in candidates:
+                return source
+        return None
+    joins = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        left = find_source(item.get("left") or item.get("left_table") or item.get("left_source"))
+        right = find_source(item.get("right") or item.get("right_table") or item.get("right_source"))
+        if not left or not right:
+            continue
+        lk = item.get("left_key") or item.get("left_on")
+        rk = item.get("right_key") or item.get("right_on") or item.get("on") or lk
+        if not lk or not rk:
+            continue
+        join = {"left": left["id"], "right": right["id"],
+                "left_key": canonical_name(lk), "right_key": canonical_name(rk),
+                "output": str(item.get("output") or item.get("output_table") or "joined")}
+        how = str(item.get("how") or item.get("type") or "inner").lower()
+        if how in {"left", "left_outer"}:
+            join["how"] = "left"
+        elif how in {"inner_drop", "soft_skip", "soft"}:
+            join["how"] = "inner_drop"
+        elif item.get("drop_unmatched") or item.get("soft_skip"):
+            join["how"] = "inner_drop"
+        if item.get("drop_unmatched") or item.get("soft_skip") or join.get("how") in {"left", "inner_drop"}:
+            join["drop_unmatched"] = True
+        joins.append(join)
+    return joins
 
 
 def _tests(case, metrics, columns, group_by, task_text, normalize=False):
@@ -695,14 +743,16 @@ def build_spec(case_path, task_path):
     query = case.get("query") or case.get("sql")
     query = str(query) if isinstance(query, str) and query.strip() else None
     code_enabled = "code" in modes or "multistep" in modes or bool(case.get("workorder") or case.get("work_order"))
+    joins = _auto_joins(case, sources, normalize=normalize)
+    output_table = joins[-1]["output"] if joins else first_source["id"]
     spec = {
         "version": 1,
         "case_id": str(case.get("case_id") or case.get("id") or case_path.stem),
         "modes": modes,
         "sources": [source for _, source in sources],
         "field_mapping": field_mapping,
-        "joins": [],
-        "output_table": first_source["id"],
+        "joins": joins,
+        "output_table": output_table,
         "cleaning": cleaning,
         "analysis": {
             "alpha": float(case.get("alpha", 0.05)),
@@ -727,6 +777,7 @@ def build_spec(case_path, task_path):
             "group_by": group_by,
             "query_declared": bool(query),
             "code_enabled": code_enabled,
+            "joins": joins,
         },
     }
     return spec

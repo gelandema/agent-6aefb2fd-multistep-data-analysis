@@ -387,9 +387,32 @@ def clean_stage(spec, outdir):
             sentinels = action.get("sentinels")
             if not isinstance(sentinels, list) or not sentinels:
                 raise ValueError(action_id + ": sentinels must be a nonempty exact-value list")
-            mask = df[col].isin(sentinels)
+            trim = bool(action.get("trim"))
+            casefold = bool(action.get("case_insensitive"))
+            if trim or casefold:
+                tokens = [str(token) for token in sentinels]
+                if trim:
+                    tokens = [token.strip() for token in tokens]
+                if casefold:
+                    tokens = [token.casefold() for token in tokens]
+                token_set = set(tokens)
+                def _is_sentinel(value):
+                    if pd.isna(value):
+                        return False
+                    text = str(value)
+                    if trim:
+                        text = text.strip()
+                    if casefold:
+                        text = text.casefold()
+                    return text in token_set
+                mask = df[col].map(_is_sentinel)
+                comparison = "optional trim/case-fold exact match"
+            else:
+                mask = df[col].isin(sentinels)
+                comparison = "exact; no trimming/case folding"
             df.loc[mask, col] = np.nan
-            details.update({"column": col, "sentinels": sentinels, "newly_missing": int(mask.sum()), "comparison": "exact; no trimming/case folding"})
+            details.update({"column": col, "sentinels": sentinels, "newly_missing": int(mask.sum()),
+                            "comparison": comparison, "trim": trim, "case_insensitive": casefold})
         elif kind == "drop_exact_duplicates":
             cols = [c for c in df.columns if c != "__source_row"]
             mask = df.duplicated(subset=cols, keep="first")
@@ -1506,6 +1529,8 @@ def build_result(spec, case, state, outdir, finalize_error=None):
     result["answer"] = result["summary"]
     result["statistics"] = "stats.json" if (outdir / "stats.json").is_file() else None
     result["field_rules"] = "field-mapping.json" if (outdir / "field-mapping.json").is_file() else None
+    result["data_dictionary"] = "field-mapping.json" if (outdir / "field-mapping.json").is_file() else None
+    result["metrics"] = list(((spec.get("analysis") or {}).get("descriptive") or {}).get("columns") or [])
     result["cleaned_records"] = cleaned_rows
     result["quality_issues"] = result["uncertainty"]
     result["limitations"] = result["uncertainty"]
@@ -1524,6 +1549,12 @@ def build_result(spec, case, state, outdir, finalize_error=None):
         if (outdir / filename).is_file():
             deliverables[key] = filename
     result["deliverables"] = deliverables
+    result["dataset"] = {"rows": cleaned_rows, "columns": cleaned_cols,
+                         "inputs": [s.get("id") for s in state.get("inputs", []) if isinstance(s, dict)],
+                         "primary_input": (spec.get("sources") or [{}])[0].get("id")}
+    result["checks"] = {s: {"status": state["steps"][s].get("status"),
+                            "execution_count": state["steps"][s].get("execution_count")}
+                        for s in STEPS}
     for optional_file, optional_key in (("query_result.json", "query"), ("code_run.json", "code")):
         path = outdir / optional_file
         if path.is_file():
@@ -1559,6 +1590,9 @@ def build_result(spec, case, state, outdir, finalize_error=None):
             result[field] = result["sources"]
         elif "figure" in field.lower() or "plot" in field.lower():
             result[field] = result["figures"] or None
+    result["result"] = {"status": result["status"], "summary": result["summary"],
+                        "counts": result["counts"], "deliverables": result["deliverables"],
+                        "pipeline_status": result.get("pipeline_status")}
     if finalize_error:
         result["errors"].append({"step": "finalize", "errors": [finalize_error]})
         result["status"] = "partial" if result["status"] == "success" else result["status"]
