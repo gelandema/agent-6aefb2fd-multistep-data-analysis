@@ -256,6 +256,8 @@ def _units_actions(case, dictionary, columns, normalize=False):
         if not target:
             continue
         unit_column = spec.get("unit_column") or spec.get("unit_field")
+        if isinstance(unit_column, str):
+            unit_column = _normal_name(unit_column) if normalize else unit_column
         factor_map = spec.get("factors")
         offset_map = spec.get("offsets")
         source_unit = spec.get("from") or spec.get("source_unit") or (dictionary.get(field) or {}).get("unit") or ""
@@ -264,6 +266,15 @@ def _units_actions(case, dictionary, columns, normalize=False):
                             "factors": {str(k): str(v) for k, v in factor_map.items()},
                             "offsets": {str(k): str(v) for k, v in offset_map.items()} if isinstance(offset_map, dict) else None,
                             "to": str(target), "source": f"case.json#units.{field}"})
+        elif spec.get("factor") is not None:
+            factor = spec.get("factor")
+            if str(factor) == "0":
+                raise ValueError(f"Zero unit factor for {field}")
+            action = {"action": "convert_unit", "column": field, "from": str(source_unit or "*"),
+                      "to": str(target), "factor": str(factor), "source": f"case.json#units.{field}"}
+            if spec.get("offset") is not None:
+                action["offset"] = str(spec["offset"])
+            actions.append(action)
         elif factor_map is not None:
             if isinstance(factor_map, dict):
                 if len(factor_map) != 1 or "*" not in factor_map:
@@ -361,7 +372,8 @@ def _cleaning_plan(case, dictionary, numeric_fields, columns, mapping_keys, norm
     fields = numeric_fields
     for field in fields:
         meta = dictionary.get(field) if isinstance(dictionary.get(field), dict) else {}
-        cfg = meta.get("outlier") or outlier_cfg
+        column_meta = columns_rules.get(field) if isinstance(columns_rules.get(field), dict) else {}
+        cfg = column_meta.get("outlier") or meta.get("outlier") or outlier_cfg
         if isinstance(cfg, str):
             cfg = {"action": cfg}
         if not isinstance(cfg, dict):
@@ -371,7 +383,7 @@ def _cleaning_plan(case, dictionary, numeric_fields, columns, mapping_keys, norm
             continue
         method = str(cfg.get("method") or "iqr").lower()
         rule = {"action": "flag_outliers", "column": field, "method": method,
-                "outlier_action": action, "source": f"case.json#dictionary.{field}.outlier" if meta.get("outlier") else "case.json#rules.outlier"}
+                "outlier_action": action, "source": f"case.json#rules.columns.{field}.outlier" if column_meta.get("outlier") else f"case.json#dictionary.{field}.outlier" if meta.get("outlier") else "case.json#rules.outlier"}
         if method == "iqr":
             rule["k"] = cfg.get("k", 1.5)
         elif method == "zscore":

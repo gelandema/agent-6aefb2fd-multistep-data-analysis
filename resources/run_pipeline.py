@@ -1508,6 +1508,10 @@ def build_result(spec, case, state, outdir, finalize_error=None):
     result["field_rules"] = "field-mapping.json" if (outdir / "field-mapping.json").is_file() else None
     result["cleaned_records"] = cleaned_rows
     result["quality_issues"] = result["uncertainty"]
+    result["limitations"] = result["uncertainty"]
+    result["evidence"] = {key: value for key, value in (
+        ("report", "report.md"), ("state", "state.json"), ("lineage", "lineage.json"),
+        ("quality", "quality.json"), ("field_mapping", "field-mapping.json")) if (outdir / value).is_file()}
     result["stages"] = [
         {"stage": s, "status": state["steps"][s].get("status"),
          "execution_count": state["steps"][s].get("execution_count"),

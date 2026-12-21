@@ -3,7 +3,7 @@
   "tests_run": 23,
   "failures": 0,
   "errors": 0,
-  "seconds": 130.42903304100037,
+  "seconds": 169.7279884815216,
   "limitations": [
     "Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
     "Joins default to exact one-to-one primary keys; explicit soft reconciliation records unmatched rows; fuzzy/many-to-many joins are refused.",
