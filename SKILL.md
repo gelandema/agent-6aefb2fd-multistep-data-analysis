@@ -1,6 +1,6 @@
 ---
 name: weekly-skill
-description: 本地执行可复核的科研数据导入、显式清洗、预声明统计（含 OLS、Welch/Student t、Mann-Whitney、ANOVA/Kruskal、卡方与相关）、SVG/300dpi PNG 可视化、SQL 查询、代码执行和数字绑定报告；支持 CSV/TSV/SQLite、自动 case 适配、逐步 checkpoint 恢复、独立篡改检查与官方 output_contract 动态定稿。
+description: 本地执行可复核的科研数据导入、显式清洗、预声明统计（含 OLS、Welch/Student t、Mann-Whitney、ANOVA/Kruskal、卡方与相关）、SVG/300dpi PNG 可视化、SQL 查询、代码执行和数字绑定报告；支持 CSV/TSV/SQLite/XLSX、逐步 checkpoint 恢复、独立篡改检查与官方 output_contract 动态定稿。
 ---
 
 # 多步骤科研数据分析
@@ -17,21 +17,21 @@ description: 本地执行可复核的科研数据导入、显式清洗、预声�
 python "$SKILL_DIR/resources/harbor_case.py" inspect --case /input/case.json --task /input/task.md --out /app/work/context.json
 ```
 
-同时读取原任务、字典和 `context.json`。标准 case 直接使用下面第 2 条自动适配命令，不必手写 spec；若 case 字段不完整或需要额外方法，再在 `/app/work/pipeline_spec.json` 写显式 spec（schema 见 `README.md`，接口示例见 `examples/synthetic_input/pipeline_spec.json`，不得照抄数字）。
+同时读取原任务、字典和 `context.json`。必须依据实际 `/input/task.md`、case 字段和真实表头，在 `/app/work/pipeline_spec.json` 写显式 spec（完整 schema 见 `README.md`，可参照 `examples/synthetic_input/pipeline_spec.json` 的接口而非其数字）；自动草稿不能替代任务设计，不能用通用描述统计冒充题面要求的清洗规则、分组检验、图表或 SQL。
 
 ### 2. 执行或恢复五步链并独立复核
 
 ```bash
-python "$SKILL_DIR/resources/run_pipeline.py" --case /input/case.json --task /input/task.md --outdir /app/output --resume --verify
+python "$SKILL_DIR/resources/run_pipeline.py" --spec /app/work/pipeline_spec.json --case /input/case.json --task /input/task.md --outdir /app/output --resume --verify
 ```
 
-`auto_case.py` 会只从实际 `case.json`/字典/规则/单位字段生成 `pipeline_spec.json`，并保留每个自动规则的来源；它会递归发现输入目录中的 CSV/TSV/SQLite/XLSX，按实际表头与声明的 metrics/group_by 建链，不依赖把文件放在某级目录或单一输入文件名。运行后必须核对 `auto_source` 与实际 task.md，若题面另有 case 字段未表达的 join、检验、图表或字段要求，修改生成的 spec 后用 `--spec /app/output/pipeline_spec.json --resume --verify` 重跑，不能把不完整的自动链当完成。若自动适配报 setup 错误，必须读错误并依据实际表头/文件手工写最小 spec 继续，不能因为自动适配失败就停止交付。首次执行可省略 `--resume`。`--verify` 在同一次运行中调用独立 `verify_pipeline.py`，只有 `VERIFY PASS` 才表示结构、哈希、checkpoint、清洗账、关键统计、图数据和报告绑定均完整；它不保证科学设计适合实际任务，agent 仍须检查设计和结论。非零退出必须读取 `state.json`、错误和 verifier 输出：修复 spec 后再次用 `--resume --verify`，不能把失败说成成功。仅验证完整的 checkpoint 会复用；其日志是 `skipped_verified`，不是重新计算。输入、该步 spec、代码或上游 execution ID 变化会使下游失效。中途失败保留已完成步骤和该步 early artifacts。
+可选用 `python "$SKILL_DIR/resources/auto_case.py" --case /input/case.json --task /input/task.md --out /app/work/auto_draft.json` 生成草稿辅助盘点，但必须逐字段对照 task.md 补齐/纠正后另存为 `/app/work/pipeline_spec.json`，不得直接把自动草稿当最终 spec。自动草稿只从实际 case/字典/规则/单位字段推导并记录 `auto_source`，会递归发现 CSV/TSV/SQLite/XLSX，支持多格式输入、多表 SQLite 和声明 join；运行后仍须核对 `auto_source` 与 `group_by`/检验/list 是否符合题面。首次执行可省略 `--resume`。`--verify` 在同一次运行中调用独立 `verify_pipeline.py`，只有 `VERIFY PASS` 才表示结构、哈希、checkpoint、清洗账、关键统计、图数据和报告绑定均完整；它不保证科学设计适合实际任务，agent 仍须检查设计和结论。非零退出必须读取 `state.json`、错误和 verifier 输出：修复 spec 后再次用 `--resume --verify`，不能把失败说成成功。仅验证完整的 checkpoint 会复用；其日志是 `skipped_verified`，不是重新计算。输入、该步 spec、代码或上游 execution ID 变化会使下游失效。中途失败保留已完成步骤和该步 early artifacts。
 
 运行器已经调用同一 `harbor_case.py finalize` 适配器；逐字段核对官方 `output_contract`，不要另造固定合同替代。需要特殊字段时，在 spec 的 `contract_mapping` 用真实 `{artifact:...}`、`{result_id:...,path:...}` 或 `{template:...}` 绑定后恢复运行。未知值保留 `null` 并说明；finalize 返回 1 表示合同未完成，不得编值消错。需要单独诊断时仍可直接运行 `harbor_case.py finalize` 与 `verify_pipeline.py`。
 
 ## 必交付产物
 
-`/app/output` 至少含 `cleaned.csv`、`field-mapping.json`、`quality.json`、`analysis-results.json`、真实 SVG 与 PNG、`report.md`、`state.json`、`lineage.json`、`run.json`、`reproduce.py`、`result.json`、`pipeline_spec.json` 和逐步 checkpoint；自动适配同时生成与固定题面兼容的 `stats.json`、`quality_report.json`、`chart.json`/`chart.png`、`query_result.json`、`code_run.json`，以及 `result.json` 中的 `modes`、`counts`、`deliverables` 和合同字段别名。
+`/app/output` 至少含 `cleaned.csv`、`field-mapping.json`、`quality.json`、`analysis-results.json`、真实 SVG 与 PNG、`report.md`、`state.json`、`lineage.json`、`run.json`、`reproduce.py`、`result.json`、`pipeline_spec.json` 和逐步 checkpoint；运行器同时生成与固定题面兼容的 `stats.json`、`quality_report.json`、`chart.json`/`chart.png`、`query_result.json`、`code_run.json`，以及 `result.json` 中的 `modes`、`counts`、`deliverables` 和合同字段别名。
 
 - `quality.json` 逐步记录行数、缺失、排除原因、证据文件与来源；缺失不默认填零，异常默认仅 flag。
 - 统计必须在 `analysis` 预先声明。设计不符、空表、缺列、重复 join key、未对齐 key 或不明确单位直接失败；不能看到结果后换方法。
