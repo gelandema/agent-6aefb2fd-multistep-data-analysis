@@ -14,6 +14,6 @@ Agent 先读实际 task、数据字典、case output_contract；标准题面可�
 
 ## 好效果
 
-本地实际运行 22 项 synthetic 测试，22 通过、0 失败、0 error；覆盖自动 case 适配（CSV/SQLite、兼容输出、SQL 查询和真实代码执行）、软对账 join、十类统计和五类图、resume 不重复、分析失败修复恢复、输入/清洗规则变化的下游失效、一对一 TSV/CSV join、重复 key 拒绝、missing 不转零、Welch/图/报告一致、SQLite SELECT 与写拒绝、空表/缺列、report/state 篡改、陈旧 checkpoint、Decimal 账和配对设计失败。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：四个新增统计方法从拒绝到完整链通过、`--verify` 从拒绝到成功、正常命令 `4→2`、缺失示例路径补齐；这是工程证据，不是官方分数。复用 `harbor_case.py` selftest 亦通过。机器可读结果见 `TEST-RESULTS.json`。
+本地实际运行 23 项 synthetic 测试，23 通过、0 失败、0 error；覆盖递归多文件自动 case 适配（CSV/SQLite/XLSX、兼容输出、SQL 查询和真实代码执行）、软对账 join、十类统计和五类图、resume 不重复、分析失败修复恢复、输入/清洗规则变化的下游失效、一对一 TSV/CSV join、重复 key 拒绝、missing 不转零、Welch/图/报告一致、SQLite SELECT 与写拒绝、空表/缺列、report/state 篡改、陈旧 checkpoint、Decimal 账和配对设计失败。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：四个新增统计方法从拒绝到完整链通过、`--verify` 从拒绝到成功、正常命令 `4→2`、缺失示例路径补齐；这是工程证据，不是官方分数。复用 `harbor_case.py` selftest 亦通过。机器可读结果见 `TEST-RESULTS.json`。
 
 本任务未加载固定 UCI 正式数据进行本地测试，也不声称基础 Agent 对照胜率或平台分数；这些须由官方运行时给出。已知边界是一对一 join、内存内处理、显式编码、常规单因素/配对设计与 simple OLS，以及无外部密钥时不能防御同时改全套代码和产物的攻击。公开作品地址见 `GITHUB_URL.txt`。

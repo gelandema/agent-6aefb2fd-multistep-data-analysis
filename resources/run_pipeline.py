@@ -183,8 +183,14 @@ def read_source(source, source_root):
         if not source.get("query"):
             raise ValueError("SQLite source requires an explicit SELECT query")
         df = sqlite_readonly(path, source["query"])
+    elif kind == "xlsx":
+        try:
+            df = pd.read_excel(path, sheet_name=source.get("sheet") or 0, dtype=str,
+                               keep_default_na=False, na_filter=False)
+        except ImportError as exc:
+            raise ValueError("Excel input requires openpyxl in the execution environment: " + str(exc)) from exc
     else:
-        raise ValueError("source.type must be csv, tsv, or sqlite")
+        raise ValueError("source.type must be csv, tsv, sqlite, or xlsx")
     if df.shape[1] == 0 or len(df) == 0:
         raise ValueError(f"Input {source.get('id')} is empty; no analysis was attempted")
     return df, path
@@ -1272,7 +1278,7 @@ def compatibility_code(spec, outdir):
 import json
 from pathlib import Path
 import pandas as pd
-cfg = {json.dumps({"metrics": metrics, "group_by": group_by}, ensure_ascii=False)}
+cfg = {repr({"metrics": metrics, "group_by": group_by})}
 df = pd.read_csv(Path(__file__).resolve().with_name("cleaned.csv"), keep_default_na=False, na_filter=False).replace("", pd.NA)
 out = {{"rows": len(df), "metrics": {{}}}}
 for col in cfg["metrics"]:
@@ -1496,6 +1502,17 @@ def build_result(spec, case, state, outdir, finalize_error=None):
     except Exception:
         cleaned_rows, cleaned_cols = 0, 0
     result["counts"] = {"rows": cleaned_rows, "columns": cleaned_cols, "inputs": len(state.get("inputs", []))}
+    result["changes"] = result["change_records"]
+    result["answer"] = result["summary"]
+    result["statistics"] = "stats.json" if (outdir / "stats.json").is_file() else None
+    result["field_rules"] = "field-mapping.json" if (outdir / "field-mapping.json").is_file() else None
+    result["cleaned_records"] = cleaned_rows
+    result["quality_issues"] = result["uncertainty"]
+    result["stages"] = [
+        {"stage": s, "status": state["steps"][s].get("status"),
+         "execution_count": state["steps"][s].get("execution_count"),
+         "outputs": state["steps"][s].get("outputs", {})}
+        for s in STEPS]
     deliverables = {}
     for key, filename in (("stats", "stats.json"), ("chart", "chart.json"), ("query", "query_result.json"),
                           ("code", "code_run.json"), ("quality_report", "quality_report.json"), ("cleaned", "cleaned.csv"),

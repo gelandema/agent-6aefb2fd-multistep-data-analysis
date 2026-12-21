@@ -15,7 +15,7 @@ python resources/harbor_case.py inspect --case examples/synthetic_input/case.jso
 python resources/run_pipeline.py --case examples/synthetic_input/case.json --task examples/synthetic_input/task.md --outdir work-output --verify
 ```
 
-第二条命令在省略 `--spec` 时由 `auto_case.py` 从实际 `case.json` 的 `modes`、`inputs`、`dictionary`、`rules`、`units`、`metrics`、`group_by`、`chart`、`query`、`workorder` 生成声明式 `pipeline_spec.json`；也显式支持 `--spec examples/synthetic_input/pipeline_spec.json` 复跑完整手动 spec 接口。`--verify` 在同一次运行中调用独立 verifier；也可以单独运行 `verify_pipeline.py --outdir work-output --case ... --task ...` 诊断。相对源路径默认相对 spec 所在目录；也可用 `--source-root DIR` 显式指定。两条正常官方命令流程见 `SKILL.md`。
+第二条命令在省略 `--spec` 时由 `auto_case.py` 从实际 `case.json` 的 `modes`、`inputs`、`dictionary`、`rules`、`units`、`metrics`、`group_by`、`chart`、`query`、`workorder` 生成声明式 `pipeline_spec.json`；它递归发现输入目录中的 CSV/TSV/SQLite/XLSX，支持同一快照多格式文件、嵌套 materials 目录、多表 SQLite 最大表选择与 `species/class/cultivar` 分组推断，并把候选与选择写入 `auto_source.input_selection`。也显式支持 `--spec examples/synthetic_input/pipeline_spec.json` 复跑完整手动 spec 接口。`--verify` 在同一次运行中调用独立 verifier；也可以单独运行 `verify_pipeline.py --outdir work-output --case ... --task ...` 诊断。相对源路径默认相对 spec 所在目录；也可用 `--source-root DIR` 显式指定。两条正常官方命令流程见 `SKILL.md`。
 
 ## pipeline_spec.json 接口
 
@@ -138,7 +138,7 @@ python resources/selftest.py
 python resources/harbor_case.py selftest
 ```
 
-自检合成 22 个端到端/负向测试（含自动 case 适配、CSV/SQLite、兼容输出、代码/SQL 执行与软对账 join）；证据见 `TEST-RESULTS.json`。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：4 个新增统计方法从不可运行到完整链并核验通过，`--verify` 参数从拒绝到成功，正常命令 `4→2`，缺失的 `examples/synthetic_render/` 路径被补齐；这些是工程证据，不是官方分数。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
+自检合成 23 个端到端/负向测试（含递归多文件自动 case 适配、CSV/TSV/SQLite/XLSX、兼容输出、代码/SQL 执行与软对账 join）；证据见 `TEST-RESULTS.json`。`benchmark/results/ablation_v1_0_vs_v1_1.json` 记录公开基线提交 `b9f9024` 对当前树的本地合成消融：4 个新增统计方法从不可运行到完整链并核验通过，`--verify` 参数从拒绝到成功，正常命令 `4→2`，缺失的 `examples/synthetic_render/` 路径被补齐；这些是工程证据，不是官方分数。独立 verifier 不导入运行器，复算关键描述统计、检验和图值，检查 300dpi pHYs、SVG XML、清洗排除账、步序/checkpoint、result 合同/产物 hash 和报告绑定。`VERIFY PASS` 不是对科学因果设计的自动批准。
 
 安全边界：这是内容完整性复核，不是带密钥的数字签名；若攻击者同时改所有产物及验证代码，本工具无法提供外部信任根。数据规模受本地内存和 900 秒平台预算限制；当前 join 仅一对一，编码需显式可解，不支持插补、模糊实体解析、复杂重复测量混合模型、自动多重校正或自动因果推断。
 

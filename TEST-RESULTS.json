@@ -1,9 +1,9 @@
 {
-  "suite": "synthetic multistep pipeline incl. auto case adapter and soft join",
-  "tests_run": 22,
+  "suite": "synthetic multistep pipeline incl. recursive auto case adapter and soft join",
+  "tests_run": 23,
   "failures": 0,
   "errors": 0,
-  "seconds": 125.20937633514404,
+  "seconds": 130.42903304100037,
   "limitations": [
     "Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
     "Joins default to exact one-to-one primary keys; explicit soft reconciliation records unmatched rows; fuzzy/many-to-many joins are refused.",

@@ -433,6 +433,40 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(mapping["join_outcomes"][0]["unmatched_right"], 1)
         self.assertEqual(read_json(soft_output / "quality.json")["output_rows"], 2)
 
+    def test_23_recursive_multifile_auto_case_discovery(self):
+        nested = self.root / "recursive_case"
+        (nested / "materials" / "nested").mkdir(parents=True)
+        (nested / "db").mkdir()
+        (nested / "materials" / "nested" / "wine.csv").write_text(
+            "class,alcohol,color intensity\n1,12.1,1.2\n1,12.8,1.4\n2,11.7,2.1\n2,12.0,2.4\n3,13.2,3.1\n3,13.6,3.4\n",
+            encoding="utf-8")
+        (nested / "materials" / "metadata.csv").write_text("id,note\n1,small\n", encoding="utf-8")
+        con = sqlite3.connect(nested / "db" / "wine.sqlite")
+        try:
+            con.execute("CREATE TABLE wine (class INTEGER, alcohol REAL)")
+            con.executemany("INSERT INTO wine VALUES (?, ?)", [(1, 12.0), (2, 13.0)])
+            con.commit()
+        finally:
+            con.close()
+        case = {"case_id": "recursive-auto", "output_contract": ["stats", "chart", "report_path"]}
+        nested.joinpath("case.json").write_text(json.dumps(case), encoding="utf-8")
+        nested.joinpath("task.md").write_text("Recursive material discovery and grouped analysis task.", encoding="utf-8")
+        output = self.root / "recursive_output"
+        env = dict(os.environ)
+        env["MPLCONFIGDIR"] = str(self.root / "mpl")
+        completed = subprocess.run([sys.executable, str(RESOURCES / "run_pipeline.py"),
+                                    "--case", str(nested / "case.json"), "--task", str(nested / "task.md"),
+                                    "--outdir", str(output), "--verify"],
+                                   text=True, capture_output=True, timeout=90, env=env)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("VERIFY PASS", completed.stdout)
+        spec = read_json(output / "pipeline_spec.json")
+        self.assertEqual(spec["auto_source"]["input_selection"]["selected"], "materials/nested/wine.csv")
+        self.assertEqual(spec["auto_source"]["primary_input"], "wine")
+        self.assertEqual(spec["analysis"]["descriptive"]["group_by"], "class")
+        self.assertNotIn("class", spec["analysis"]["descriptive"]["columns"])
+        self.assertEqual(read_json(output / "result.json")["status"], "success")
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -442,7 +476,7 @@ def main():
     loader = unittest.TestLoader()
     suite = loader.loadTestsFromTestCase(PipelineTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    evidence = {"suite": "synthetic multistep pipeline incl. auto case adapter and soft join", "tests_run": result.testsRun,
+    evidence = {"suite": "synthetic multistep pipeline incl. recursive auto case adapter and soft join", "tests_run": result.testsRun,
                 "failures": len(result.failures), "errors": len(result.errors), "seconds": time.time()-start,
                 "limitations": ["Only synthetic inputs are executed; fixed UCI Concrete/Iris/Wine cases remain for the official runtime.",
                                 "Joins default to exact one-to-one primary keys; explicit soft reconciliation records unmatched rows; fuzzy/many-to-many joins are refused.",

@@ -24,8 +24,11 @@ NON_NUMERIC_MISSING_TOKENS = {
     "nd", "n.d.", "n/d", "bdl", "<lod", "< lod", "lod", "not detected",
     "below detection limit", "below limit of detection", "trace", "tr",
 }
-INPUT_KEYS = ("inputs", "input", "files", "data", "tables", "datasets", "source", "sources")
+INPUT_KEYS = ("inputs", "input", "files", "data", "tables", "datasets", "source", "sources",
+              "materials", "materials_dir", "input_dir", "input_root", "data_dir", "dataset_dir")
+DATA_SUFFIXES = {".csv", ".tsv", ".txt", ".data", ".sqlite", ".sqlite3", ".db", ".xlsx"}
 NUMERIC_TYPES = {"numeric", "number", "integer", "float", "double", "continuous", "real", "int"}
+GROUP_NAMES = {"group", "grp", "class", "species", "cultivar", "treatment", "variety", "category", "label", "target"}
 
 
 def load_json(path):
@@ -117,24 +120,47 @@ def _source_for(path, case, case_dir):
         return source
     if suffix in (".sqlite", ".sqlite3", ".db"):
         tables = _sqlite_tables(path)
+        if not tables:
+            raise ValueError(f"SQLite input has no readable table: {path.name}")
         table = case.get("table") or case.get("table_name") or case.get("sqlite_table")
+        selection = "declared"
         if not table:
             if "data" in tables:
                 table = "data"
+                selection = "named_data_table"
             elif len(tables) == 1:
                 table = tables[0]
+                selection = "single_table"
             else:
-                raise ValueError(
-                    "SQLite input has multiple tables and no explicit case.table/table_name: " + ", ".join(tables)
-                )
+                counts = {}
+                try:
+                    con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+                    try:
+                        for candidate in tables:
+                            counts[candidate] = int(con.execute(
+                                "SELECT COUNT(*) FROM " + '"' + str(candidate).replace('"', '""') + '"').fetchone()[0])
+                    finally:
+                        con.close()
+                except Exception:
+                    counts = {}
+                table = max(tables, key=lambda t: (counts.get(t, -1), t))
+                selection = "largest_table_by_row_count"
         if table not in tables:
             raise ValueError(f"Declared SQLite table {table!r} not found; available: {', '.join(tables)}")
         quoted = str(table).replace('"', '""')
         return {"id": re.sub(r"[^A-Za-z0-9_]+", "_", path.stem).strip("_") or "db",
                 "type": "sqlite", "path": rel, "query": f'SELECT * FROM "{quoted}"',
-                "table": str(table), "available_tables": tables}
-    if suffix in (".xlsx", ".xls"):
-        raise ValueError("Excel input is not supported by this local pipeline; export to CSV/TSV or SQLite explicitly")
+                "table": str(table), "available_tables": tables,
+                "table_selection": {"selected": str(table), "policy": selection, "candidates": tables}}
+    if suffix == ".xlsx":
+        source = {"id": re.sub(r"[^A-Za-z0-9_]+", "_", path.stem).strip("_") or "input",
+                  "type": "xlsx", "path": rel}
+        if isinstance(case.get("input"), dict):
+            if case["input"].get("sheet"):
+                source["sheet"] = case["input"]["sheet"]
+        return source
+    if suffix == ".xls":
+        raise ValueError("Legacy .xls input requires an explicit CSV/TSV/SQLite export; only .xlsx can be read locally")
     raise ValueError(f"Unsupported input file type: {path.name}")
 
 
@@ -165,6 +191,10 @@ def _columns_for(source_path, source, case):
             return [d[0] for d in cur.description or []]
         finally:
             con.close()
+    if suffix == ".xlsx":
+        import pandas as pd
+        frame = pd.read_excel(source_path, sheet_name=source.get("sheet") or 0, nrows=0)
+        return [str(c) for c in frame.columns]
     return []
 
 
@@ -386,6 +416,9 @@ def _numeric_metric_subset(path, source, metrics, mapping):
             sep = "\t" if suffix == ".tsv" or source.get("type") == "tsv" else ","
             df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, na_filter=False,
                              encoding=source.get("encoding") or "utf-8-sig")
+        elif suffix == ".xlsx":
+            df = pd.read_excel(path, sheet_name=source.get("sheet") or 0, dtype=str,
+                               keep_default_na=False, na_filter=False)
         else:
             import sqlite3 as _sql
             con = _sql.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
@@ -521,26 +554,70 @@ def build_spec(case_path, task_path):
     dictionary = _dictionary(case)
     rules = _rules(case)
     modes = _modes(case, task_text)
-    # Resolve and de-duplicate declared input files.
+    # Resolve declared input files/directories, then fall back to a recursive
+    # scan of the actual case directory.  Official cases may place materials
+    # under input/, materials/, or a nested directory and may include several
+    # formats of the same snapshot (CSV + SQLite), so the old single-file
+    # immediate-directory assumption is not sufficient.
     paths = []
+    declared = False
     for key in INPUT_KEYS:
         if key in case:
             for raw in _input_values(case[key]):
+                declared = True
                 path = Path(raw)
                 if not path.is_absolute():
                     path = case_dir / path
-                if path.is_file() and path.resolve() not in [p.resolve() for p in paths]:
+                if path.is_dir():
+                    for child in sorted(path.rglob("*")):
+                        if child.is_file() and child.suffix.lower() in DATA_SUFFIXES and child.resolve() not in [p.resolve() for p in paths]:
+                            paths.append(child)
+                elif path.is_file() and path.resolve() not in [p.resolve() for p in paths]:
                     paths.append(path)
     if not paths:
-        candidates = [p for p in sorted(case_dir.iterdir()) if p.is_file() and p.suffix.lower() in {".csv", ".tsv", ".sqlite", ".sqlite3", ".db"}]
-        if len(candidates) == 1:
-            paths = candidates
+        candidates = [p for p in sorted(case_dir.rglob("*"))
+                      if p.is_file() and p.suffix.lower() in DATA_SUFFIXES
+                      and not any(part in {".git", "__pycache__", "output", "outputs"} for part in p.parts)]
+        # Exclude cached/derived artifacts; candidate files are the real case
+        # materials provided by the organizer.
+        if candidates:
+            def rank(candidate):
+                suffix = candidate.suffix.lower()
+                # Prefer tabular text over SQLite copies for the primary table;
+                # this keeps a multi-table SQLite database as an auxiliary
+                # source while SQL queries can still reach the original DB.
+                priority = 0 if suffix in {".csv", ".tsv", ".txt", ".data"} else 1 if suffix in {".sqlite", ".sqlite3", ".db"} else 2
+                try:
+                    size = candidate.stat().st_size
+                except OSError:
+                    size = 0
+                return (priority, -size, candidate.name)
+            paths = sorted(candidates, key=rank)
+            selection = {"declared": False, "candidate_count": len(paths),
+                         "candidates": [p.relative_to(case_dir).as_posix() for p in paths],
+                         "selected": paths[0].relative_to(case_dir).as_posix(),
+                         "policy": "recursive case-directory scan; tabular text before SQLite, then largest file"}
+        else:
+            selection = {"declared": False, "candidate_count": 0, "candidates": [], "selected": None}
+    else:
+        selection = {"declared": declared, "candidate_count": len(paths),
+                     "candidates": [p.relative_to(case_dir).as_posix() if p.resolve().is_relative_to(case_dir.resolve()) else str(p) for p in paths],
+                     "selected": paths[0].relative_to(case_dir).as_posix() if paths[0].resolve().is_relative_to(case_dir.resolve()) else str(paths[0]),
+                     "policy": "declared input order"}
     if not paths:
-        raise ValueError("case.json declares no readable local input table; cannot fabricate data")
+        raise ValueError("case.json declares no readable local input table and recursive case-directory scan found no CSV/TSV/SQLite data; cannot fabricate data")
+    # Keep supported readable table types for primary construction; xlsx is
+    # supported via openpyxl, and is dropped when a tabular/SQLite copy exists.
+    if any(p.suffix.lower() != ".xlsx" for p in paths):
+        paths = [p for p in paths if p.suffix.lower() != ".xlsx"]
+    if any(p.suffix.lower() in {".csv", ".tsv", ".sqlite", ".sqlite3", ".db", ".xlsx"} for p in paths):
+        paths = [p for p in paths if p.suffix.lower() != ".xls"]
+    if any(p.suffix.lower() in {".csv", ".tsv", ".sqlite", ".sqlite3", ".db"} for p in paths):
+        paths = [p for p in paths if p.suffix.lower() in {".csv", ".tsv", ".sqlite", ".sqlite3", ".db"}]
     sources = []
     for path in paths:
         source = _source_for(path, case, case_dir)
-        if source["id"] in {s["id"] for s in sources}:
+        if source["id"] in {s["id"] for _, s in sources}:
             source["id"] = source["id"] + "_" + str(len(sources) + 1)
         sources.append((path, source))
     first_path, first_source = sources[0]
@@ -572,11 +649,29 @@ def build_spec(case_path, task_path):
         first_path, first_source, metrics, field_mapping[first_source["id"]])
     if not metrics:
         raise ValueError("No declared metric has any parseable numeric observation; descriptive analysis cannot be fabricated")
-    numeric_fields = _numeric_fields(case, dictionary, canonical_columns, metrics)
-    group_by = case.get("group_by") or case.get("by")
-    group_by = _normal_name(group_by) if group_by and normalize else group_by
-    if group_by not in canonical_columns:
+    group_by = case.get("group_by") or case.get("by") or case.get("group") or case.get("class_column")
+    if isinstance(group_by, (list, tuple)) and len(group_by) == 1:
+        group_by = group_by[0]
+    group_by = _normal_name(group_by) if isinstance(group_by, str) and normalize else group_by
+    if not isinstance(group_by, str) or group_by not in canonical_columns:
         group_by = None
+    if not group_by:
+        inferred = []
+        for col in canonical_columns:
+            meta = dictionary.get(col) if isinstance(dictionary.get(col), dict) else {}
+            role = " ".join(str(meta.get(k) or "") for k in ("role", "semantic", "type", "kind")).lower()
+            if col in GROUP_NAMES or any(word in role for word in ("group", "class", "category", "label", "target", "species", "cultivar")):
+                inferred.append(col)
+        if len(inferred) == 1:
+            group_by = inferred[0]
+    explicit_metrics = bool(_as_list(case.get("metrics") or case.get("columns")))
+    if group_by and not explicit_metrics and group_by in metrics:
+        metrics = [m for m in metrics if m != group_by]
+    if not metrics:
+        raise ValueError("No numeric metric remains after excluding the declared grouping column")
+    # A grouping column is not a descriptive numeric metric; keep it in the
+    # mapped table and cleaning rules, but do not report its mean as a metric.
+    numeric_fields = _numeric_fields(case, dictionary, canonical_columns, metrics)
     cleaning = _cleaning_plan(case, dictionary, numeric_fields, canonical_columns,
                               list(field_mapping[first_source["id"]].keys()), normalize=normalize, group_by=group_by)
     plots = _plot_plan(case, metrics, canonical_columns, group_by, task_text, normalize=normalize)
@@ -612,6 +707,7 @@ def build_spec(case_path, task_path):
             "modes": modes,
             "normalize_columns": normalize,
             "primary_input": first_source["id"],
+            "input_selection": selection,
             "extra_inputs": [s["id"] for _, s in sources[1:]],
             "metrics": metrics,
             "nonnumeric_metrics": nonnumeric_metrics,
